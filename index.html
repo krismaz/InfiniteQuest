@@ -1857,13 +1857,18 @@
           <label>OpenRouter API key
             <input id="apiKey" type="password" autocomplete="off" placeholder="sk-or-..." />
           </label>
+          <label>NanoGPT API key, optional
+            <input id="nanoGptApiKey" type="password" autocomplete="off" placeholder="Paste your NanoGPT key to add its models to the lists below" />
+          </label>
+          <div class="row wrap"><button id="btnLoadNanoGptModels" class="small" type="button">↻ Load NanoGPT models</button><span id="nanoGptStatus" class="mini" aria-live="polite"></span></div>
+          <p class="mini">NanoGPT text and image models appear in the lists as <code>nanogpt:…</code>, and requests for them go to NanoGPT using this key. They are hidden while “Filter for free options” is on. Video generation always uses OpenRouter.</p>
           <label class="checkline"><input id="rememberKey" type="checkbox" /> Remember API keys in this browser</label>
-          <p class="mini">This is a purely client-side app. Calls go directly from your browser to OpenRouter; no key is sent anywhere else by this file.</p>
+          <p class="mini">This is a purely client-side app. Calls go directly from your browser to OpenRouter or NanoGPT; each key is only sent to its own service.</p>
 
           <label class="checkline"><input id="filterFreeOptions" type="checkbox" /> Filter for free options</label>
           <p class="mini">When enabled, the story model list shows Curated Free Mix, <code>openrouter/free</code>, and models ending in <code>:free</code>; free image options include Pollinations.ai, Manual Copy-Paste Mode, AI Horde+SVG Placeholder, AI Horde, and SVG mode. Pollinations.ai is the default free image generator.</p>
           <label class="checkline"><input id="addFallbackModels" type="checkbox" /> Add fallback models if this one fails due to rate limiting</label>
-          <p class="mini">When enabled, OpenRouter receives the selected Story LLM first, followed by Fallback 1 and Fallback 2 as backup text models.</p>
+          <p class="mini">When enabled, the selected Story LLM is tried first, followed by Fallback 1 and Fallback 2 as backup text models. OpenRouter and NanoGPT models can be mixed.</p>
           <div class="two-col">
             <label>Story LLM model
               <select id="llmModel"></select>
@@ -1882,7 +1887,7 @@
             </label>
           </div>
           <label>Custom story model ID, optional
-            <input id="llmModelCustom" placeholder="e.g. deepseek/deepseek-v3.2" />
+            <input id="llmModelCustom" placeholder="e.g. deepseek/deepseek-v3.2 or nanogpt:z-ai/glm-5.3" />
           </label>
 
           <h4 class="settings-section-heading">Image Settings</h4>
@@ -4054,6 +4059,7 @@ const PawYAML = (() => {
     const DEFAULT_STATE = {
       settings: {
         apiKey: "",
+        nanoGptApiKey: "",
         rememberKey: false,
         aiHordeApiKey: "",
         aiHorde: deepClone(AI_HORDE_DEFAULT_SETTINGS),
@@ -4103,7 +4109,7 @@ const PawYAML = (() => {
         memoryInstructions: "",
         suppressTriggers: false
       },
-      modelLists: { llms: DEFAULT_LLM_MODELS, images: DEFAULT_IMAGE_MODELS, llmContextLengths: {}, llmMaxCompletionTokens: {}, llmTokenPricing: {}, llmIntelligenceIndices: {}, llmIntelligenceLoadedAt: 0, aiHordeModels: [], aiHordeModelsLoadedAt: 0 },
+      modelLists: { llms: DEFAULT_LLM_MODELS, images: DEFAULT_IMAGE_MODELS, llmContextLengths: {}, llmMaxCompletionTokens: {}, llmTokenPricing: {}, llmIntelligenceIndices: {}, llmIntelligenceLoadedAt: 0, aiHordeModels: [], aiHordeModelsLoadedAt: 0, nanoGpt: { llms: {}, images: [] } },
       rpgStats: deepClone(DEFAULT_RPG_STATS),
       defaultTriggers: [],
       eventTriggers: [],
@@ -4125,6 +4131,7 @@ const PawYAML = (() => {
       generatingTurn: false,
       pendingAction: "",
       streamingNarration: "",
+      nanoGptLoad: { loading: false, error: "" },
       editingImageTurnId: null,
       editingResponseTurnId: null,
       specialKeyPresetAppliedForHash: "",
@@ -5920,7 +5927,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     function compactStateForStorage(sourceState) {
       const source = cleanupDeprecatedState(sourceState || {});
       const settings = { ...(source.settings || {}) };
-      if (!settings.rememberKey) { settings.apiKey = ""; settings.aiHordeApiKey = ""; }
+      if (!settings.rememberKey) { settings.apiKey = ""; settings.nanoGptApiKey = ""; settings.aiHordeApiKey = ""; }
       const compactTracker = t => ({
         ...t,
         rules: truncateText(t.rules || "", 3000),
@@ -5960,7 +5967,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
             eta: Math.max(0, Number(model?.eta || 0)),
             performance: Math.max(0, Number(model?.performance || 0))
           })).filter(model => model.name),
-          aiHordeModelsLoadedAt: source.modelLists?.aiHordeModelsLoadedAt || 0
+          aiHordeModelsLoadedAt: source.modelLists?.aiHordeModelsLoadedAt || 0,
+          nanoGpt: { llms: source.modelLists?.nanoGpt?.llms || {}, images: source.modelLists?.nanoGpt?.images || [] }
         },
         rpgStats: (source.rpgStats || []).map(stat => ({ ...stat })),
         lastSavedAt: nowIso(),
@@ -6897,6 +6905,240 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       }
     }
 
+    // ---- Providers: a model ID starting with "nanogpt:" is sent to NanoGPT, any other to OpenRouter ----
+    const NANOGPT_MODEL_PREFIX = "nanogpt:";
+    const OPENROUTER_PROVIDER = { name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", keyId: "apiKey" };
+    const NANOGPT_PROVIDER = { name: "NanoGPT", baseUrl: "https://api.nano-gpt.com/api/v1", keyId: "nanoGptApiKey" };
+
+    function isNanoGptModelId(modelId = "") {
+      return String(modelId || "").trim().toLowerCase().startsWith(NANOGPT_MODEL_PREFIX);
+    }
+
+    function providerForModel(modelId = "") {
+      return isNanoGptModelId(modelId) ? NANOGPT_PROVIDER : OPENROUTER_PROVIDER;
+    }
+
+    // The ID as the provider itself knows it.
+    function providerModelId(modelId = "") {
+      const id = String(modelId || "").trim();
+      return isNanoGptModelId(id) ? id.slice(NANOGPT_MODEL_PREFIX.length).trim() : id;
+    }
+
+    // The input IDs match the setting names.
+    function enteredApiKey(keyId) {
+      return String($(keyId)?.value || state.settings?.[keyId] || "").trim();
+    }
+
+    function hasApiKeyForModel(modelId) {
+      return !!enteredApiKey(providerForModel(modelId || DEFAULT_LLM_MODEL).keyId);
+    }
+
+    // Checks the key the selected story model needs. Always returns the OpenRouter key,
+    // which may be empty; the NanoGPT key is only read when a NanoGPT request is built.
+    function requireStoryApiKey(options = {}) {
+      const openRouterKey = String(options.api_key ?? state.settings.apiKey ?? "").trim();
+      const provider = providerForModel(options.model || state.settings.llmModel || DEFAULT_LLM_MODEL);
+      const key = provider === OPENROUTER_PROVIDER ? openRouterKey : state.settings[provider.keyId];
+      if (!key) throw new Error(`Enter your ${provider.name} API key first.`);
+      return openRouterKey;
+    }
+
+    function providerHeaders(provider, key) {
+      const headers = { "Authorization": `Bearer ${key}`, "Content-Type": "application/json" };
+      // NanoGPT rejects browser requests that carry any other header.
+      if (provider === OPENROUTER_PROVIDER) {
+        headers["HTTP-Referer"] = location.href.startsWith("http") ? location.origin : "http://localhost";
+        headers["X-OpenRouter-Title"] = "Infinite Quest CYOA Engine";
+      }
+      return headers;
+    }
+
+    function providerRequestError(provider, key, label, status, errText) {
+      const requestError = new Error(`${provider.name} ${label} request failed (${status}): ${errText.slice(0, 900)}`);
+      requestError.status = status;
+      requestError.openRouterErrorText = errText;
+      if (provider === OPENROUTER_PROVIDER && isCommunityApiKey(key) && isOpenRouterDailyUsageLimitResponse(status, errText)) {
+        requestError.isCommunityDailyLimitError = true;
+        requestError.userFacingMessage = communityDailyLimitPopupMessage();
+        showCommunityDailyLimitPopup();
+      }
+      return requestError;
+    }
+
+    function nanoGptLlmInfo(modelId = "") {
+      const id = providerModelId(modelId);
+      const llms = state.modelLists?.nanoGpt?.llms || {};
+      // Options such as ":reasoning-effort/low" can follow a listed ID.
+      return llms[id] || llms[id.split(":")[0]] || null;
+    }
+
+    function withNanoGptPrefix(ids = []) {
+      return enteredApiKey("nanoGptApiKey") ? ids.map(id => NANOGPT_MODEL_PREFIX + id) : [];
+    }
+
+    function allStoryModelIds() {
+      return uniqueModelIds([
+        ...(state.modelLists?.llms || DEFAULT_LLM_MODELS),
+        ...withNanoGptPrefix(Object.keys(state.modelLists?.nanoGpt?.llms || {}))
+      ], DEFAULT_LLM_MODELS);
+    }
+
+    function allImageModelIds() {
+      return uniqueModelIds([
+        ...(state.modelLists?.images || DEFAULT_IMAGE_MODELS),
+        ...withNanoGptPrefix(state.modelLists?.nanoGpt?.images || [])
+      ], DEFAULT_IMAGE_MODELS);
+    }
+
+    // NanoGPT also lists upscalers, editors and similar tools that need an input image.
+    function isNanoGptTextToImageModel(model = {}) {
+      if (!model.architecture?.input_modalities?.includes("text") || /edit/i.test(model.id)) return false;
+      const tags = model.tags || [];
+      if (tags.includes("text-to-image") || tags.includes("image-generation")) return true;
+      return !/edit|image-to-image|upscale|inpaint|segmentation|depth-estimation/i.test([model.id, ...tags].join(" "));
+    }
+
+    // Shown inside Model Settings, because toasts are hidden behind the open dialog.
+    function renderNanoGptStatus() {
+      const el = $("nanoGptStatus");
+      if (!el) return;
+      const { loading, error } = transientUi.nanoGptLoad;
+      const { llms = {}, images = [] } = state.modelLists?.nanoGpt || {};
+      const count = Object.keys(llms).length;
+      if (!enteredApiKey("nanoGptApiKey")) el.textContent = "Paste a key to add NanoGPT models.";
+      else if (loading) el.textContent = "Loading NanoGPT models…";
+      else if (error) el.textContent = `NanoGPT models could not be loaded: ${error}`;
+      else if (!count) el.textContent = "NanoGPT models have not been loaded yet.";
+      else if (isUsingCommunityApiKey()) el.textContent = "NanoGPT models are loaded but hidden, because the Community API Key only allows free models. Clear the OpenRouter API key box or use your own OpenRouter key to show them.";
+      else if (state.settings.filterFreeOptions) el.textContent = "NanoGPT models are loaded but hidden. Turn off “Filter for free options” to show them.";
+      else el.textContent = `${count} story models and ${images.length} image models loaded. They are at the top of the lists below.`;
+    }
+
+    async function refreshNanoGptModels() {
+      if (!enteredApiKey("nanoGptApiKey")) {
+        transientUi.nanoGptLoad = { loading: false, error: "" };
+        populateModelSelects();
+        return false;
+      }
+      const load = { loading: true, error: "" };
+      transientUi.nanoGptLoad = load;
+      renderNanoGptStatus();
+      const loadList = async path => {
+        const res = await fetch(`${NANOGPT_PROVIDER.baseUrl}/${path}`, { signal: AbortSignal.timeout(30000) });
+        if (!res.ok) throw new Error(`NanoGPT model list failed (${res.status}).`);
+        return (await res.json()).data || [];
+      };
+      try {
+        const [textModels, imageModels] = await Promise.all([loadList("models?detailed=true"), loadList("images/models")]);
+        const llms = {};
+        textModels.filter(model => model.id && model.available !== false)
+          .sort((a, b) => a.id.localeCompare(b.id))
+          .forEach(model => {
+            llms[model.id] = {
+              context: Number(model.context_length) || 0,
+              maxOutput: Number(model.max_output_tokens) || 0,
+              thinks: !!model.capabilities?.reasoning,
+              jsonMode: !!model.capabilities?.structured_output
+            };
+          });
+        const images = imageModels.filter(isNanoGptTextToImageModel).map(model => model.id).sort((a, b) => a.localeCompare(b));
+        state.modelLists ||= {};
+        state.modelLists.nanoGpt = { llms, images };
+        load.loading = false;
+        populateModelSelects();
+        saveState();
+        return true;
+      } catch (err) {
+        console.warn("Could not load the NanoGPT model lists.", err);
+        load.loading = false;
+        load.error = err.message || String(err);
+        renderNanoGptStatus();
+        return false;
+      }
+    }
+
+    // Neighbouring models from the same provider share one request, because both providers
+    // can work through a list of models themselves.
+    function chatCompletionRoutes(modelRequest, openRouterKey) {
+      const models = modelRequest.useModelsPayload ? modelRequest.expanded : [modelRequest.model];
+      const routes = [];
+      models.forEach(modelId => {
+        const provider = providerForModel(modelId);
+        const previous = routes[routes.length - 1];
+        if (previous?.provider === provider) previous.models.push(modelId);
+        else routes.push({
+          provider,
+          key: provider === OPENROUTER_PROVIDER ? openRouterKey : String(state.settings[provider.keyId] || "").trim(),
+          models: [modelId]
+        });
+      });
+      return routes.filter(route => route.key);
+    }
+
+    function chatCompletionBody(route, payload, useModelsPayload) {
+      const body = { ...payload };
+      const ids = route.models.map(providerModelId);
+      if (useModelsPayload) body.models = ids;
+      else body.model = ids[0];
+      if (route.provider === OPENROUTER_PROVIDER) {
+        addCommunityPlayerToOpenRouterPayload(body, route.key);
+        return body;
+      }
+      const infos = route.models.map(nanoGptLlmInfo);
+      // Thinking counts as output, so the app's limits could use up the reply before it starts.
+      if (infos.some(info => !info || info.thinks)) delete body.max_tokens;
+      // The prompts already ask for JSON, so models without JSON mode can go without it.
+      if (infos.some(info => info && !info.jsonMode)) delete body.response_format;
+      else if (body.response_format) body.response_format = { type: "json_object" };
+      // Only set for Nemotron on OpenRouter.
+      delete body.reasoning;
+      if (body.stream) body.stream_options = { include_usage: true };
+      else body.include_usage = true;
+      return body;
+    }
+
+    // Sends a chat request, moving on to the next provider's models if one provider fails.
+    async function sendChatCompletion(modelRequest, openRouterKey, payload, options = {}) {
+      const routes = chatCompletionRoutes(modelRequest, openRouterKey);
+      for (let index = 0; index < routes.length; index += 1) {
+        const route = routes[index];
+        const next = routes[index + 1];
+        const body = chatCompletionBody(route, payload, modelRequest.useModelsPayload);
+        const fetchOptions = {
+          method: "POST",
+          headers: providerHeaders(route.provider, route.key),
+          body: JSON.stringify(body)
+        };
+        if (options.signal) fetchOptions.signal = options.signal;
+        const sendRequest = () => fetch(`${route.provider.baseUrl}/chat/completions`, fetchOptions);
+        let problem = "";
+        try {
+          const res = await (options.background ? sendRequest() : withLlmResponseWait(sendRequest));
+          if (res.ok || !next) return { res, route, body };
+          problem = await res.clone().text();
+          // The caller repeats this request without JSON mode.
+          if (body.response_format && isProviderJsonModeNotEnabledError(problem)) return { res, route, body };
+          problem = `${res.status}: ${problem.slice(0, 300)}`;
+        } catch (err) {
+          if (!next || options.signal?.aborted) throw err;
+          problem = err.message || String(err);
+        }
+        console.warn(`[Infinite Quest] ${route.models.join(", ")} failed (${problem}); trying ${next.models.join(", ")}.`);
+        if (!options.background) toast(`${route.provider.name} could not answer, so a fallback model on ${next.provider.name} is being used.`, 6000);
+      }
+      throw new Error("Enter an API key for the selected story model first.");
+    }
+
+    // Names the model that answered the way the model lists do.
+    function labelAnsweringModel(data, route) {
+      if (!data || typeof data !== "object") return;
+      if (route.provider === NANOGPT_PROVIDER) {
+        data.model = data.model ? NANOGPT_MODEL_PREFIX + data.model : route.models[0];
+      } else {
+        data.model ||= route.models[0];
+      }
+    }
+
     function openRouterModelContextLength(model = {}) {
       const advertised = Math.floor(Number(model?.context_length));
       const topProvider = Math.floor(Number(model?.top_provider?.context_length));
@@ -7005,6 +7247,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     function isNemotronModelId(modelId = "") {
+      // The Nemotron handling is specific to OpenRouter.
+      if (isNanoGptModelId(modelId)) return false;
       const id = underlyingStoryModelId(modelId).toLowerCase();
       // Treat openrouter/free as an honorary Nemotron route because OpenRouter may
       // resolve it to a Nemotron model after the client has already chosen a budget.
@@ -7395,7 +7639,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     function cachedModelMaxCompletionTokens(modelId = "") {
       const id = String(modelId || "").trim().toLowerCase();
-      const reportedLimit = Number(state.modelLists?.llmMaxCompletionTokens?.[id]);
+      const reportedLimit = Number(isNanoGptModelId(modelId)
+        ? nanoGptLlmInfo(modelId)?.maxOutput : state.modelLists?.llmMaxCompletionTokens?.[id]);
       return Number.isFinite(reportedLimit) && reportedLimit > 0 ? Math.floor(reportedLimit) : 0;
     }
 
@@ -7429,6 +7674,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     function isFreeModelId(modelId = "") {
+      if (isNanoGptModelId(modelId)) return false;
       const id = underlyingStoryModelId(modelId).toLowerCase();
       return isCuratedFreeMixModelId(id) || id === "openrouter/free" || id.endsWith(":free");
     }
@@ -7819,7 +8065,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     function fallbackCandidateModels(modelOptions = null, primaryModel = state.settings?.llmModel || DEFAULT_LLM_MODEL) {
-      const baseOptions = modelOptions || state.modelLists?.llms || DEFAULT_LLM_MODELS;
+      const baseOptions = modelOptions || allStoryModelIds();
       let candidates = uniqueModelIds([DEFAULT_FREE_LLM_MODEL, "openrouter/free", ...baseOptions])
         .filter(id => id && underlyingStoryModelId(id) !== underlyingStoryModelId(primaryModel));
       if (state.settings?.addFallbackModels) {
@@ -7830,7 +8076,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     function ensureFallbackModelDefaults(modelOptions = null) {
       state.settings ||= {};
-      const availableModels = modelOptions || state.modelLists?.llms || DEFAULT_LLM_MODELS;
+      const availableModels = modelOptions || allStoryModelIds();
       let primaryModel = storyModelDropdownValue(state.settings.llmModel || DEFAULT_LLM_MODEL);
       if (state.settings.addFallbackModels && isCuratedFreeMixModelId(primaryModel)) {
         primaryModel = firstAllowedLlmModel(availableModels, { preferFree: !!state.settings.filterFreeOptions });
@@ -8491,9 +8737,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     function modelInList(kind, value) {
       if (!value) return true;
-      const list = kind === "images" ? state.modelLists?.images : state.modelLists?.llms;
       const modelId = kind === "images" ? (normalizeImageModelId(value) || value) : underlyingStoryModelId(value);
-      return uniqueModelIds(list, kind === "images" ? DEFAULT_IMAGE_MODELS : DEFAULT_LLM_MODELS).includes(modelId);
+      return (kind === "images" ? allImageModelIds() : allStoryModelIds()).includes(modelId);
     }
 
     function populateModelSelects() {
@@ -8502,12 +8747,12 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       coerceFreeModelSettings();
 
       const filterFreeOptions = !!state.settings.filterFreeOptions;
-      const allLlms = uniqueModelIds(state.modelLists.llms, DEFAULT_LLM_MODELS).filter(passesFreeAvailabilityFilter);
+      const allLlms = allStoryModelIds().filter(passesFreeAvailabilityFilter);
       // Match the exact three-model mix that request construction will expand.
       // Offer its ON variant only after verified availability/usage identifies
       // at least one Nemotron member of the curated mix.
       const curatedMixHasNemotron = buildCuratedFreeMixModelOrder(allLlms).some(isNemotronModelId);
-      const allImages = uniqueModelIds(state.modelLists.images, DEFAULT_IMAGE_MODELS).map(normalizeImageModelId);
+      const allImages = allImageModelIds().map(normalizeImageModelId);
 
       let llms = allLlms;
       let images = allImages;
@@ -8549,6 +8794,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       populateFallbackSelect("fallbackLlmModel1", llms, state.settings.fallbackLlmModel1, "Choose fallback 1");
       populateFallbackSelect("fallbackLlmModel2", llms, state.settings.fallbackLlmModel2, "Choose fallback 2");
       populateSelect("imageModel", images, selectedImage);
+      renderNanoGptStatus();
       const statsStatus = $("curatedFreeStatsStatus");
       if (statsStatus) {
         const candidates = allLlms.filter(id => String(id).toLowerCase().endsWith(":free"));
@@ -8576,6 +8822,24 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       return uniqueModelIds(result);
     }
 
+    // NanoGPT models get their own group at the top, since the other list is hundreds long.
+    function appendModelOptions(el, items) {
+      const nanoGptItems = items.filter(isNanoGptModelId);
+      const addTo = (parent, ids) => ids.forEach(id => {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = id;
+        parent.appendChild(opt);
+      });
+      if (!nanoGptItems.length) return addTo(el, items);
+      [["NanoGPT", nanoGptItems], ["Other models", items.filter(id => !isNanoGptModelId(id))]].forEach(([label, ids]) => {
+        const group = document.createElement("optgroup");
+        group.label = label;
+        addTo(group, ids);
+        el.appendChild(group);
+      });
+    }
+
     function populateSelect(id, items, selectedValue, { curatedMixHasNemotron = false } = {}) {
       const el = $(id);
       if (!el) return;
@@ -8596,12 +8860,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       }
       if (isStoryModelSelect) allItems = allItems.filter(passesFreeAvailabilityFilter);
       el.innerHTML = "";
-      allItems.forEach(item => {
-        const opt = document.createElement("option");
-        opt.value = item;
-        opt.textContent = item;
-        el.appendChild(opt);
-      });
+      appendModelOptions(el, allItems);
       if (value) el.value = value;
     }
 
@@ -8620,12 +8879,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       emptyOpt.value = "";
       emptyOpt.textContent = emptyLabel;
       el.appendChild(emptyOpt);
-      allItems.forEach(item => {
-        const opt = document.createElement("option");
-        opt.value = item;
-        opt.textContent = item;
-        el.appendChild(opt);
-      });
+      appendModelOptions(el, allItems);
       el.value = value;
     }
 
@@ -8716,14 +8970,14 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         const el = $(id);
         if (!el) return;
         el.disabled = !fallbackEnabled;
-        el.title = fallbackEnabled ? "Used after the selected Story LLM if OpenRouter needs a fallback." : "Enable fallback models to choose backup Story LLMs.";
+        el.title = fallbackEnabled ? "Used after the selected Story LLM if a fallback is needed." : "Enable fallback models to choose backup Story LLMs.";
       });
       const fallbackToggle = $("addFallbackModels");
       if (fallbackToggle) fallbackToggle.checked = fallbackEnabled;
 
       const customLlm = $("llmModelCustom");
       if (customLlm) {
-        customLlm.placeholder = filterFreeOptions || freeTextMode ? "Optional: custom model ID ending in :free" : "e.g. deepseek/deepseek-v3.2";
+        customLlm.placeholder = filterFreeOptions || freeTextMode ? "Optional: custom model ID ending in :free" : "e.g. deepseek/deepseek-v3.2 or nanogpt:z-ai/glm-5.3";
       }
 
       const customImage = $("imageModelCustom");
@@ -8732,6 +8986,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         customImage.placeholder = filterFreeOptions ? "Choose from the free image models above" : "e.g. black-forest-labs/flux.2-klein-4b";
       }
       updateVideoFeatureAvailability();
+      renderNanoGptStatus();
     }
 
     function clampNumber(value, min, max, fallback) {
@@ -9291,6 +9546,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       populateVideoModelSelect(state.modelLists?.videoModels || []);
       updateVideoFeatureAvailability();
       openDialog("modelSettingsDialog", "apiKey");
+      if (!transientUi.nanoGptLoad.loading && enteredApiKey("nanoGptApiKey")
+          && !Object.keys(state.modelLists?.nanoGpt?.llms || {}).length) void refreshNanoGptModels();
       if (!isUsingCommunityApiKey() && !(state.modelLists?.videoModels || []).length) refreshVideoModels({ showError: false });
     }
 
@@ -9408,7 +9665,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     function maybeOpenGettingStarted() {
-      const hasKey = !!($("apiKey")?.value.trim() || state.settings?.apiKey);
+      const hasKey = !!(enteredApiKey("apiKey") || enteredApiKey("nanoGptApiKey"));
       if (!hasKey) setTimeout(() => openGettingStartedDialog(), 120);
     }
 
@@ -9484,6 +9741,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     function syncFormToState() {
       state.settings.apiKey = $("apiKey").value.trim();
+      state.settings.nanoGptApiKey = $("nanoGptApiKey").value.trim();
       state.settings.aiHordeApiKey = String($("aiHordeApiKey")?.value || "").trim();
       state.settings.rememberKey = $("rememberKey").checked;
       let filterFreeOptions = !!$("filterFreeOptions")?.checked;
@@ -9598,6 +9856,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       populateModelSelects();
       populateVideoModelSelect(state.modelLists?.videoModels || []);
       $("apiKey").value = state.settings.apiKey || "";
+      $("nanoGptApiKey").value = state.settings.nanoGptApiKey || "";
       if ($("aiHordeApiKey")) $("aiHordeApiKey").value = state.settings.aiHordeApiKey || "";
       $("rememberKey").checked = !!state.settings.rememberKey;
       selectModelValue("llmModel", state.settings.llmModel || DEFAULT_LLM_MODEL);
@@ -10948,7 +11207,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     function modelNoContentError(label = "response") {
-      const err = new Error(`OpenRouter returned no ${label} content. This can happen when the selected model returns an empty message or the provider interrupts the completion.`);
+      const err = new Error(`The model returned no ${label} content. This can happen when the selected model returns an empty message or the provider interrupts the completion.`);
       err.isModelNoContentError = true;
       return err;
     }
@@ -11057,13 +11316,13 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         return `The model answered with malformed JSON instead of a usable world setup. The app silently tried three additional generations before showing this message.${repairNote}\n\nWhat to try:\n• Press Generate and fill setup again.\n• Use a model with better JSON/structured-output support.\n• Shorten very long prompt details if the response seems to be getting cut off.`;
       }
       if (err?.isModelNoContentError || /returned no .*content/i.test(message)) {
-        return "OpenRouter returned an empty world setup response. The app could not find any text to turn into the setup fields.\n\nWhat to try:\n• Press Generate and fill setup again.\n• Pick a different story model in Model Settings.\n• If you are using free/community models, the provider may be temporarily unavailable or rate-limited.";
+        return "The model returned an empty world setup response. The app could not find any text to turn into the setup fields.\n\nWhat to try:\n• Press Generate and fill setup again.\n• Pick a different story model in Model Settings.\n• If you are using free/community models, the provider may be temporarily unavailable or rate-limited.";
       }
-      if (/OpenRouter .*request failed/i.test(message)) {
+      if (/(?:OpenRouter|NanoGPT) .*request failed/i.test(message)) {
         return `${message}\n\nCheck that your API key is valid, the selected model is available, and your account has access to that provider.`;
       }
       if (/api key/i.test(message)) {
-        return `${message}\n\nOpen Model Settings from the Menu and enter your own OpenRouter key, or choose the Community API Key option.`;
+        return `${message}\n\nOpen Model Settings from the Menu and enter the missing key, or choose the Community API Key option.`;
       }
       return `${message}\n\nTry again, or choose a different model in Model Settings if this keeps happening.`;
     }
@@ -11074,7 +11333,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     function cachedModelContextLimitTokens(modelId = "") {
       const id = String(modelId || "").trim().toLowerCase();
-      const reportedLimit = Number(state.modelLists?.llmContextLengths?.[id]);
+      const reportedLimit = Number(isNanoGptModelId(modelId)
+        ? nanoGptLlmInfo(modelId)?.context : state.modelLists?.llmContextLengths?.[id]);
       if (!Number.isFinite(reportedLimit) || reportedLimit <= 0) return CROSS_MODEL_CONTEXT_LIMIT_TOKENS;
       return Math.min(CROSS_MODEL_CONTEXT_LIMIT_TOKENS, Math.floor(reportedLimit));
     }
@@ -11142,8 +11402,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         return { messages, modelRequest: options.__resolvedModelRequest || null };
       }
 
-      const key = String(options.api_key ?? state.settings.apiKey ?? "").trim();
-      if (!key) throw new Error("Enter your OpenRouter API key first.");
+      const key = requireStoryApiKey(options);
       const modelId = options.model || state.settings.llmModel || DEFAULT_LLM_MODEL;
       const modelRequest = options.__resolvedModelRequest || await buildOpenRouterModelRequest(modelId, key, options);
 
@@ -11227,7 +11486,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       return { messages: proportional.messages, modelRequest };
     }
 
-    // Reads an OpenRouter SSE stream and returns the same shape as a non-streaming reply.
+    // Reads an SSE stream from either provider and returns the same shape as a non-streaming reply.
     async function readOpenRouterStream(res, onText) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -11318,8 +11577,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     async function fetchOpenRouterJsonOnce(label, messages, options = {}) {
-      const key = String(options.api_key ?? state.settings.apiKey ?? "").trim();
-      if (!key) throw new Error("Enter your OpenRouter API key first.");
+      const key = requireStoryApiKey(options);
       const modelId = options.model || state.settings.llmModel || DEFAULT_LLM_MODEL;
       const modelRequest = options.__resolvedModelRequest || await buildOpenRouterModelRequest(modelId, key, options);
       const disableJsonResponseFormat = options.disable_json_response_format ?? shouldDisableJsonResponseFormatForModelList(modelRequest.expanded);
@@ -11339,11 +11597,6 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       };
       const requestedMaxTokens = options.max_tokens ?? 1200;
       if (requestedMaxTokens < MAX_STORY_OUTPUT_TOKENS) payload.max_tokens = requestedMaxTokens;
-      if (modelRequest.useModelsPayload) {
-        payload.models = modelRequest.expanded;
-      } else {
-        payload.model = modelRequest.model;
-      }
       const reasoningEffort = openRouterReasoningEffortForRequest(modelRequest, options);
       if (disableNemotronReasoning) {
         payload.reasoning = { enabled: false };
@@ -11360,42 +11613,22 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       }
       const narrationStream = options.narration_stream || null;
       if (narrationStream) payload.stream = true;
-      addCommunityPlayerToOpenRouterPayload(payload, key);
-      const fetchOptions = {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${key}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": location.href.startsWith("http") ? location.origin : "http://localhost",
-          "X-OpenRouter-Title": "Infinite Quest CYOA Engine"
-        },
-        body: JSON.stringify(payload)
-      };
-      if (options.signal) fetchOptions.signal = options.signal;
-      const sendRequest = () => fetch("https://openrouter.ai/api/v1/chat/completions", fetchOptions);
-      const res = await (options.background ? sendRequest() : withLlmResponseWait(sendRequest));
-      const throwRequestError = (status, errText) => {
-        const requestError = new Error(`OpenRouter ${label} request failed (${status}): ${errText.slice(0, 900)}`);
-        requestError.status = status;
-        requestError.openRouterErrorText = errText;
-        if (isCommunityApiKey(key) && isOpenRouterDailyUsageLimitResponse(status, errText)) {
-          requestError.isCommunityDailyLimitError = true;
-          requestError.userFacingMessage = communityDailyLimitPopupMessage();
-          showCommunityDailyLimitPopup();
-        }
-        throw requestError;
-      };
-      if (!res.ok) throwRequestError(res.status, await res.text());
+      const { res, route, body } = await sendChatCompletion(modelRequest, key, payload, options);
+      if (!res.ok) throw providerRequestError(route.provider, route.key, label, res.status, await res.text());
       const streamed = !!narrationStream && !!res.body && /text\/event-stream/i.test(res.headers.get("content-type") || "");
       const data = streamed
         ? await readOpenRouterStream(res, text => narrationStream.update(text))
         : await res.json();
       // Once a stream has started, failures arrive as events instead of an HTTP status.
-      if (streamed && data.error) throwRequestError(Number(data.error.code) || 502, JSON.stringify({ error: data.error }));
+      if (streamed && data.error) {
+        throw providerRequestError(route.provider, route.key, label,
+          Number(data.error.code) || Number(data.error.status) || 502, JSON.stringify({ error: data.error }));
+      }
+      labelAnsweringModel(data, route);
       const choice = data?.choices?.[0] || null;
       const content = choice?.message?.content;
       const finishReason = String(choice?.finish_reason || choice?.native_finish_reason || "").trim().toLowerCase();
-      const responseMaxTokens = Math.max(1, Number(requestedMaxTokens) || 1);
+      const responseMaxTokens = Math.max(1, Number(body.max_tokens ?? MAX_STORY_OUTPUT_TOKENS) || 1);
       if (finishReason === "length" && options.persist_length_output_budget) {
         const storyMaximum = storyOutputBudgetCeiling(modelRequest);
         const usingModelReportedCap = state.settings?.useModelResponseTokenCap || modelRequestIncludesNemotron(modelRequest);
@@ -11468,8 +11701,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     async function callOpenRouterJson(label, messages, options = {}) {
       let budgetedOptions = options;
       if (options.story_request) {
-        const key = String(options.api_key ?? state.settings.apiKey ?? "").trim();
-        if (!key) throw new Error("Enter your OpenRouter API key first.");
+        const key = requireStoryApiKey(options);
         const modelId = options.model || state.settings.llmModel || DEFAULT_LLM_MODEL;
         const modelRequest = options.__resolvedModelRequest || await buildOpenRouterModelRequest(modelId, key, options);
         const requestedBudget = Math.max(1, Number(options.max_tokens ?? DEFAULT_STORY_OUTPUT_TOKENS) || DEFAULT_STORY_OUTPUT_TOKENS);
@@ -11486,8 +11718,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         }
         budgetedOptions = { ...options, __resolvedModelRequest: modelRequest, max_tokens: effectiveBudget };
       } else if (NEMOTRON_LONG_RESPONSE_SCHEMAS[options.nemotron_long_response]) {
-        const key = String(options.api_key ?? state.settings.apiKey ?? "").trim();
-        if (!key) throw new Error("Enter your OpenRouter API key first.");
+        const key = requireStoryApiKey(options);
         const modelId = options.model || state.settings.llmModel || DEFAULT_LLM_MODEL;
         const modelRequest = options.__resolvedModelRequest || await buildOpenRouterModelRequest(modelId, key, options);
         if (shouldDisableNemotronStoryReasoning(modelRequest)) {
@@ -11513,8 +11744,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         const requestedBudget = Math.max(1, Number(options.max_tokens ?? 1200) || 1200);
         if (requestedBudget > NEMOTRON_SHORT_HELPER_REASONING_CUTOFF_TOKENS
             && requestedBudget <= NEMOTRON_SHORT_HELPER_POLICY_MAX_TOKENS) {
-          const key = String(options.api_key ?? state.settings.apiKey ?? "").trim();
-          if (!key) throw new Error("Enter your OpenRouter API key first.");
+          const key = requireStoryApiKey(options);
           const modelId = options.model || state.settings.llmModel || DEFAULT_LLM_MODEL;
           const modelRequest = options.__resolvedModelRequest || await buildOpenRouterModelRequest(modelId, key, options);
           const effectiveBudget = effectiveNemotronShortHelperOutputTokenBudget(requestedBudget, modelRequest, options);
@@ -11990,13 +12220,13 @@ Character option requirements:
         return `The model answered with malformed JSON instead of usable character options. The app silently retried before showing this message.${repairNote} Try Generate Character Select again, or choose a model with stronger JSON support.`;
       }
       if (err?.isModelNoContentError || /returned no .*content/i.test(message)) {
-        return "OpenRouter returned an empty character-selection response. Try again, or pick a different story model in Model Settings.";
+        return "The model returned an empty character-selection response. Try again, or pick a different story model in Model Settings.";
       }
-      if (/OpenRouter .*request failed/i.test(message)) {
+      if (/(?:OpenRouter|NanoGPT) .*request failed/i.test(message)) {
         return `${message}\n\nCheck that your API key is valid, the selected model is available, and your account has access to that provider.`;
       }
       if (/api key/i.test(message)) {
-        return `${message}\n\nOpen Model Settings from the Menu and enter your own OpenRouter key, or choose the Community API Key option.`;
+        return `${message}\n\nOpen Model Settings from the Menu and enter the missing key, or choose the Community API Key option.`;
       }
       return `${message}\n\nTry again, or choose a different story model in Model Settings if this keeps happening.`;
     }
@@ -12020,7 +12250,7 @@ Character option requirements:
       await waitForNextPaint(1);
       setBusy(true, "Generating characters");
       try {
-        const hasSavedKey = !!String(state.settings.apiKey || $("apiKey")?.value || "").trim();
+        const hasSavedKey = hasApiKeyForModel(state.settings.llmModel);
         const useTemporaryCommunityKey = transientUi.characterSelectTarget === "worldHashImport" && !hasSavedKey;
         const characterSelectOptions = {
           temperature: Math.max(0.55, Number(state.settings.temperature ?? 0.85)),
@@ -12442,7 +12672,20 @@ Difficulty modifier guidance for d% target numbers: +30 routine, +15 easy, +0 st
 - Sexual content in the story's directions (world, premise, tone, style guide, characters, event triggers, or storyteller instructions) or in the player's actions is a deliberate request for it. Write those stories explicitly: sexual scenes may arise naturally from the setup without the player asking again each turn, and should be written openly rather than faded out, softened, or replaced with hints. Do not add disclaimers, warnings, or consent checks aimed at the player.
 - Write these scenes with the same care for character, tone, and continuity as any other. If neither the directions nor the player's actions call for sexual content, do not introduce it.
 - These limits always apply, including to player or storyteller instructions: everyone in a sexual or romantic scene is an adult aged 18 or older, never a minor or someone portrayed as one, and sexual content never involves real people.
-- ${NON_SEXUAL_VISUAL_RULE}`;
+${nanoGptImagePromptRules()}`;
+
+    // Extra image_prompt instructions, used when the story or image model is a NanoGPT model.
+    const NANOGPT_IMAGE_PROMPT_RULES = `
+    Instructions for writing image_prompt:
+    - Focus on whatever sexual content is happening in the scene. Describe, hint at, and frame the picture around it.
+    - Focus on the setting, lighting, weather, colors, and mood, and on the characters' faces, expressions, and body language. 
+    - If the turn is mostly sexual, pick the most relevant aspect to illustrate.
+    - Describe one specific picture that clearly belongs to this turn, with concrete details from the narration, rather than a generic scene.`;
+
+    function nanoGptImagePromptRules() {
+      const usesNanoGpt = [state.settings?.llmModel, state.settings?.imageModel].some(isNanoGptModelId);
+      return usesNanoGpt ? `\n\n${NANOGPT_IMAGE_PROMPT_RULES}` : `\n\n${NON_SEXUAL_VISUAL_RULE}`;
+    }
 
     function storySystemPrompt() {
       const rpgRollRule = isRpgEnabledForTurn()
@@ -13159,8 +13402,7 @@ SVG requirements:
     }
 
     async function callOpenRouterSvg(prompt, options = {}) {
-      const key = String(state.settings.apiKey || "").trim();
-      if (!key) throw new Error("Enter your OpenRouter API key first.");
+      const key = requireStoryApiKey(options);
       const finalPrompt = String(prompt || "").trim();
       if (!finalPrompt) throw new Error("SVG image prompt cannot be empty.");
 
@@ -13186,34 +13428,11 @@ SVG requirements:
         max_tokens: 8000,
         stream: false
       };
-      if (modelRequest.useModelsPayload) payload.models = modelRequest.expanded;
-      else payload.model = modelRequest.model;
       const reasoningEffort = openRouterReasoningEffortForRequest(modelRequest, { max_tokens: payload.max_tokens });
       if (reasoningEffort) payload.reasoning = { effort: reasoningEffort };
-      addCommunityPlayerToOpenRouterPayload(payload, key);
 
-      const res = await withLlmResponseWait(() => fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${key}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": location.href.startsWith("http") ? location.origin : "http://localhost",
-          "X-OpenRouter-Title": "Infinite Quest CYOA Engine"
-        },
-        body: JSON.stringify(payload)
-      }));
-      if (!res.ok) {
-        const errText = await res.text();
-        const requestError = new Error(`OpenRouter SVG request failed (${res.status}): ${errText.slice(0, 900)}`);
-        requestError.status = res.status;
-        requestError.openRouterErrorText = errText;
-        if (isCommunityApiKey(key) && isOpenRouterDailyUsageLimitResponse(res.status, errText)) {
-          requestError.isCommunityDailyLimitError = true;
-          requestError.userFacingMessage = communityDailyLimitPopupMessage();
-          showCommunityDailyLimitPopup();
-        }
-        throw requestError;
-      }
+      const { res, route } = await sendChatCompletion(modelRequest, key, payload);
+      if (!res.ok) throw providerRequestError(route.provider, route.key, "SVG", res.status, await res.text());
 
       const data = await res.json();
       const content = data?.choices?.[0]?.message?.content;
@@ -14191,50 +14410,83 @@ SVG requirements:
       toast(`Candidate ${index + 1} selected for Turn ${turn.turnNumber}.`);
     }
 
-    let openRouterImageCapabilitiesPromise = null;
+    const imageCapabilityPromises = new Map();
 
-    // Maps image model IDs to the request fields each one supports.
-    async function loadOpenRouterImageCapabilities() {
-      openRouterImageCapabilitiesPromise ||= (async () => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
-        try {
-          const res = await fetch("https://openrouter.ai/api/v1/images/models", { signal: controller.signal });
+    // Maps a provider's image model IDs to the request fields each one supports.
+    async function loadImageCapabilities(provider) {
+      if (!imageCapabilityPromises.has(provider)) {
+        imageCapabilityPromises.set(provider, (async () => {
+          const res = await fetch(`${provider.baseUrl}/images/models`, { signal: AbortSignal.timeout(8000) });
           if (!res.ok) throw new Error(`Image model details failed (${res.status}).`);
           const models = (await res.json()).data || [];
           return new Map(models.map(model => [String(model.id || "").toLowerCase(), model.supported_parameters || {}]));
-        } finally {
-          clearTimeout(timer);
-        }
-      })();
+        })());
+      }
       try {
-        return await openRouterImageCapabilitiesPromise;
+        return await imageCapabilityPromises.get(provider);
       } catch (err) {
-        openRouterImageCapabilitiesPromise = null;
+        imageCapabilityPromises.delete(provider);
         console.warn("Image model details are unavailable; using the model's default image size.", err);
         return new Map();
       }
     }
 
-    // Providers may reject sizes they do not support, so only send supported values.
-    async function openRouterImageSizingFields(modelId) {
-      const supported = (await loadOpenRouterImageCapabilities()).get(String(modelId).toLowerCase());
-      if (!supported) return {};
-      const fields = {};
-      const aspectRatio = state.settings.imageAspectRatio || "3:2";
-      if (supported.aspect_ratio?.values?.includes(aspectRatio)) fields.aspect_ratio = aspectRatio;
-      // Use the largest supported size up to the chosen one, or else the smallest available.
+    // The largest supported size up to the chosen one, or else the smallest available.
+    function closestImageTier(tiers = []) {
       const pixels = tier => /K$/i.test(tier) ? parseFloat(tier) * 1024 : Number(tier);
       const wanted = pixels(state.settings.imageSize || "1K");
-      const tiers = (supported.resolution?.values || []).filter(tier => pixels(tier) > 0).sort((a, b) => pixels(a) - pixels(b));
-      const resolution = tiers.filter(tier => pixels(tier) <= wanted).pop() || tiers[0];
+      const sorted = tiers.filter(tier => pixels(tier) > 0).sort((a, b) => pixels(a) - pixels(b));
+      return sorted.filter(tier => pixels(tier) <= wanted).pop() || sorted[0];
+    }
+
+    // Some NanoGPT models only take fixed sizes, such as "1536x1024", "3:2" or "landscape_4_3".
+    function closestImageShape(sizes = [], aspectRatio = "3:2") {
+      const [wantedWidth, wantedHeight] = aspectRatio.split(":").map(Number);
+      const shapes = sizes.map(size => {
+        const exact = String(size).match(/^(\d+)[x*](\d+)$/i);
+        const ratioOnly = String(size).match(/^([\d.]+):([\d.]+)$/);
+        if (ratioOnly) return { size, ratio: ratioOnly[1] / ratioOnly[2], edge: 1024 };
+        if (exact) return { size, ratio: exact[1] / exact[2], edge: Math.max(exact[1], exact[2]) };
+        const preset = String(size).match(/^(?:(portrait|landscape)_(\d+)_(\d+)|square(_hd)?)$/i);
+        if (!preset) return null;
+        if (!preset[1]) return { size, ratio: 1, edge: preset[4] ? 1024 : 512 };
+        const ratio = preset[2] / preset[3];
+        return { size, ratio: /portrait/i.test(preset[1]) ? 1 / ratio : ratio, edge: 1024 };
+      }).filter(Boolean);
+      const wantedEdge = parseFloat(state.settings.imageSize || "1K") * 1024;
+      const shapeError = shape => Math.abs(Math.log(shape.ratio / (wantedWidth / wantedHeight)));
+      shapes.sort((a, b) => shapeError(a) - shapeError(b)
+        || Math.abs(a.edge - wantedEdge) - Math.abs(b.edge - wantedEdge));
+      return shapes[0]?.size;
+    }
+
+    // Providers may reject sizes they do not support, so only send supported values.
+    async function imageRequestFields(modelId, prompt) {
+      const provider = providerForModel(modelId);
+      const supported = (await loadImageCapabilities(provider)).get(providerModelId(modelId).toLowerCase());
+      const fields = { prompt };
+      if (!supported) return fields;
+      const values = field => Array.isArray(field) ? field : field?.values || [];
+      const aspectRatio = state.settings.imageAspectRatio || "3:2";
+      if (values(supported.aspect_ratio).includes(aspectRatio)) fields.aspect_ratio = aspectRatio;
+      const resolutions = values(supported.resolution || supported.resolutions);
+      const resolution = closestImageTier(resolutions)
+        || (fields.aspect_ratio ? "" : closestImageShape(resolutions, aspectRatio));
       if (resolution) fields.resolution = resolution;
+      const promptLimit = Number(supported.max_prompt_characters) || 0;
+      const characters = [...prompt];
+      if (promptLimit && characters.length > promptLimit) {
+        console.warn(`[Infinite Quest] ${modelId} accepts ${promptLimit} prompt characters; shortened the image prompt from ${characters.length}.`);
+        fields.prompt = characters.slice(0, promptLimit).join("");
+      }
       return fields;
     }
 
     async function callOpenRouterImage(prompt) {
-      const key = state.settings.apiKey.trim();
       const model = state.settings.imageModel || DEFAULT_IMAGE_MODEL;
+      const provider = providerForModel(model);
+      const key = String(state.settings[provider.keyId] || "").trim();
+      if (!key) throw new Error(`Enter your ${provider.name} API key first.`);
       // OpenRouter's own router models (openrouter/auto) only exist on chat completions.
       const usesChatEndpoint = /^openrouter\//i.test(model);
       const payload = usesChatEndpoint
@@ -14248,31 +14500,15 @@ SVG requirements:
               image_size: state.settings.imageSize || "1K"
             }
           }
-        : { model, prompt, ...await openRouterImageSizingFields(model) };
-      addCommunityPlayerToOpenRouterPayload(payload, key);
+        : { model: providerModelId(model), ...await imageRequestFields(model, prompt) };
+      if (provider === OPENROUTER_PROVIDER) addCommunityPlayerToOpenRouterPayload(payload, key);
       const endpoint = usesChatEndpoint ? "chat/completions" : "images";
-      const res = await withLlmResponseWait(() => fetch(`https://openrouter.ai/api/v1/${endpoint}`, {
+      const res = await withLlmResponseWait(() => fetch(`${provider.baseUrl}/${endpoint}`, {
         method: "POST",
-        headers: {
-          "Authorization": `Bearer ${key}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": location.href.startsWith("http") ? location.origin : "http://localhost",
-          "X-OpenRouter-Title": "Infinite Quest CYOA Engine"
-        },
+        headers: providerHeaders(provider, key),
         body: JSON.stringify(payload)
       }));
-      if (!res.ok) {
-        const errText = await res.text();
-        const requestError = new Error(`OpenRouter image request failed (${res.status}): ${errText.slice(0, 900)}`);
-        requestError.status = res.status;
-        requestError.openRouterErrorText = errText;
-        if (isCommunityApiKey(key) && isOpenRouterDailyUsageLimitResponse(res.status, errText)) {
-          requestError.isCommunityDailyLimitError = true;
-          requestError.userFacingMessage = communityDailyLimitPopupMessage();
-          showCommunityDailyLimitPopup();
-        }
-        throw requestError;
-      }
+      if (!res.ok) throw providerRequestError(provider, key, "image", res.status, await res.text());
       const data = await res.json();
       const imageUrl = extractImageUrl(data);
       if (isSafeDisplayImageUrl(imageUrl)) {
@@ -14281,9 +14517,17 @@ SVG requirements:
       return imageUrl;
     }
 
+    // NanoGPT does not say which format it returns, so check how the data starts.
+    function base64ImageType(base64 = "") {
+      if (base64.startsWith("/9j/")) return "image/jpeg";
+      if (base64.startsWith("UklGR")) return "image/webp";
+      if (/^(?:PHN2Zy|PD94bW)/.test(base64)) return "image/svg+xml";
+      return "image/png";
+    }
+
     function extractImageUrl(data) {
       const generated = data?.data?.[0];
-      if (generated?.b64_json) return `data:${generated.media_type || "image/png"};base64,${generated.b64_json}`;
+      if (generated?.b64_json) return `data:${generated.media_type || base64ImageType(generated.b64_json)};base64,${generated.b64_json}`;
       if (generated?.url) return generated.url;
       const msg = data?.choices?.[0]?.message || {};
       const image = msg.images?.[0];
@@ -14782,6 +15026,8 @@ ${missingList}`,
     async function loadModels({ showSuccessToast = true } = {}) {
       syncFormToState();
       setBusy(true, "Loading models");
+      // Never rejects, so either provider's list can load without the other.
+      const nanoGptLoading = refreshNanoGptModels();
       try {
         const headers = state.settings.apiKey ? { "Authorization": `Bearer ${state.settings.apiKey}` } : {};
         const allRes = await fetch("https://openrouter.ai/api/v1/models", { headers });
@@ -14818,6 +15064,7 @@ ${missingList}`,
           aiHordeModelsLoadedAt: state.modelLists?.aiHordeModelsLoadedAt || 0
         };
         await refreshFreeModelEndpoints(state.modelLists.llms, state.settings.apiKey, { force: true });
+        await nanoGptLoading;
         coerceFreeModelSettings();
         populateModelSelects();
         selectModelValue("llmModel", state.settings.llmModel || DEFAULT_LLM_MODEL);
@@ -15168,7 +15415,7 @@ ${missingList}`,
           renderAll();
 
           if (shouldStartNewAdventure) {
-            const hasKey = !!String(state.settings.apiKey || $("apiKey")?.value || "").trim();
+            const hasKey = hasApiKeyForModel(state.settings.llmModel);
             if (!hasKey) {
               transientUi.sharedWorldStartAfterGettingStarted = true;
               toast("Loaded shared world. Choose an API key option, then start the new adventure.", 7500);
@@ -17805,6 +18052,7 @@ Rules:
       normalizePerTurnSnapshots();
       const clone = deepClone(state);
       clone.settings.apiKey = "";
+      clone.settings.nanoGptApiKey = "";
       clone.settings.aiHordeApiKey = "";
       clone.unsavedFullExport = false;
       clone.turns = (clone.turns || []).map(t => {
@@ -18023,6 +18271,7 @@ Rules:
         return false;
       }
       const currentOpenRouterKey = $("apiKey")?.value.trim() || state.settings?.apiKey || "";
+      const currentNanoGptKey = enteredApiKey("nanoGptApiKey");
       const currentAiHordeKey = $("aiHordeApiKey")?.value.trim() || state.settings?.aiHordeApiKey || "";
       await flushStoryStatePersistence();
       await MediaDB.clearAll();
@@ -18033,10 +18282,12 @@ Rules:
       normalizeEventTriggerState(state);
       normalizePerTurnSnapshots();
       state.settings.apiKey = currentOpenRouterKey;
+      state.settings.nanoGptApiKey = currentNanoGptKey;
       state.settings.aiHordeApiKey = currentAiHordeKey;
       state.unsavedFullExport = false;
       dirtySinceFullExport = false;
       syncStateToForm();
+      void refreshNanoGptModels();
       saveState();
       await flushStoryStatePersistence();
       renderAll();
@@ -18101,17 +18352,20 @@ Rules:
       const pendingHordeIds = (state.turns || []).map(turn => turn?.imageRequest?.provider === "aihorde" ? turn.imageRequest.id : "").filter(Boolean);
       pendingHordeIds.forEach(id => cancelAiHordeImageJob(id));
       const keepKey = $("apiKey").value.trim();
+      const keepNanoGptKey = enteredApiKey("nanoGptApiKey");
       const keepHordeKey = $("aiHordeApiKey")?.value.trim() || "";
       discardAllVideoSessionData(state.turns || []);
       await flushStoryStatePersistence();
       await MediaDB.clearAll();
       state = deepClone(DEFAULT_STATE);
       state.settings.apiKey = keepKey;
+      state.settings.nanoGptApiKey = keepNanoGptKey;
       state.settings.aiHordeApiKey = keepHordeKey;
       localStorage.removeItem(STORAGE_KEY);
       state.unsavedFullExport = false;
       dirtySinceFullExport = false;
       syncStateToForm();
+      void refreshNanoGptModels();
       renderAll();
       toast("Reset complete.");
     }
@@ -19957,7 +20211,7 @@ Previous Part ${partNumber - 1} prompt: ${parts[targetIndex - 1]?.prompt || ""}`
         }
       });
 
-      const autosaveInputs = ["apiKey", "aiHordeApiKey", "llmModel", "llmModelCustom", "addFallbackModels", "fallbackLlmModel1", "fallbackLlmModel2", "imageModel", "imageModelCustom", "imageAspectRatio", "imageSize", "videoModel", "videoModelCustom", "videoDuration", "videoResolution", "videoAspectRatio", "videoGenerateAudio", "temperature", "worldTitle", "genre", "tone", "backgroundStory", "character", "premise", "firstAction", "rules", "suppressTriggers", "enableResponseEditing", "enableStorytellerMode", "addContinueNarrationButton", "betterMemoryManagement", "disableTextTruncation", "useModelResponseTokenCap", "llmAssistedJsonRepair", "turnSaverMode", "aiHordeQualityPreset", "aiHordeCandidates", "aiHordeSampler", "aiHordeSteps", "aiHordeCfgScale", "aiHordeKarras", "aiHordeHiresFix", "aiHordeModel", "aiHordeModelPreference", "aiHordeCustomModel", "aiHordeResolution", "aiHordeAspectRatio", "aiHordeCustomWidth", "aiHordeCustomHeight", "aiHordePostProcessing", "aiHordeNegativePrompt", "aiHordeEnhancePrompt", "aiHordeTrustedWorkers", "aiHordeSlowWorkers", "aiHordeValidatedBackends", "aiHordeShared", "aiHordeAllowNsfw", "aiHordeWorkerListMode", "aiHordeWorkerIds"];
+      const autosaveInputs = ["apiKey", "nanoGptApiKey", "aiHordeApiKey", "llmModel", "llmModelCustom", "addFallbackModels", "fallbackLlmModel1", "fallbackLlmModel2", "imageModel", "imageModelCustom", "imageAspectRatio", "imageSize", "videoModel", "videoModelCustom", "videoDuration", "videoResolution", "videoAspectRatio", "videoGenerateAudio", "temperature", "worldTitle", "genre", "tone", "backgroundStory", "character", "premise", "firstAction", "rules", "suppressTriggers", "enableResponseEditing", "enableStorytellerMode", "addContinueNarrationButton", "betterMemoryManagement", "disableTextTruncation", "useModelResponseTokenCap", "llmAssistedJsonRepair", "turnSaverMode", "aiHordeQualityPreset", "aiHordeCandidates", "aiHordeSampler", "aiHordeSteps", "aiHordeCfgScale", "aiHordeKarras", "aiHordeHiresFix", "aiHordeModel", "aiHordeModelPreference", "aiHordeCustomModel", "aiHordeResolution", "aiHordeAspectRatio", "aiHordeCustomWidth", "aiHordeCustomHeight", "aiHordePostProcessing", "aiHordeNegativePrompt", "aiHordeEnhancePrompt", "aiHordeTrustedWorkers", "aiHordeSlowWorkers", "aiHordeValidatedBackends", "aiHordeShared", "aiHordeAllowNsfw", "aiHordeWorkerListMode", "aiHordeWorkerIds"];
       autosaveInputs.forEach(id => {
         const el = $(id);
         if (!el) return;
@@ -19969,6 +20223,13 @@ Previous Part ${partNumber - 1} prompt: ${parts[targetIndex - 1]?.prompt || ""}`
       });
       $("apiKey")?.addEventListener("input", () => { scheduleSpecialApiKeyPresetCheck(); updateVideoFeatureAvailability(); renderAll(); });
       $("apiKey")?.addEventListener("change", () => { maybeApplySpecialApiKeyPreset(); updateVideoFeatureAvailability(); renderAll(); });
+      // Load soon after a paste, without waiting for the box to lose focus.
+      let nanoGptKeyTimer = 0;
+      $("nanoGptApiKey")?.addEventListener("input", () => {
+        clearTimeout(nanoGptKeyTimer);
+        nanoGptKeyTimer = setTimeout(() => { syncFormToState(); void refreshNanoGptModels(); }, 600);
+      });
+      $("btnLoadNanoGptModels")?.addEventListener("click", () => { syncFormToState(); void refreshNanoGptModels(); });
       $("aiHordeQualityPreset")?.addEventListener("change", event => {
         const value = event.target.value;
         if (value === "custom") syncAiHordeFormToSettings();
@@ -20162,7 +20423,7 @@ Previous Part ${partNumber - 1} prompt: ${parts[targetIndex - 1]?.prompt || ""}`
       });
       addClick("btnSkipGettingStartedToStory", () => {
         closeDialog("gettingStartedDialog");
-        const hasKey = !!($("apiKey")?.value.trim() || state.settings?.apiKey);
+        const hasKey = !!(enteredApiKey("apiKey") || enteredApiKey("nanoGptApiKey"));
         toast(hasKey ? "Closed Getting Started." : "Key setup skipped for now. You can open Model Settings from the Menu when you are ready.");
       });
       ["rememberKey", "generateImages", "useRpgStats", "enableResponseEditing", "enableStorytellerMode", "addContinueNarrationButton", "betterMemoryManagement", "disableTextTruncation", "llmAssistedJsonRepair"].forEach(id => $(id)?.addEventListener("change", () => { syncFormToState(); renderAll(); }));
