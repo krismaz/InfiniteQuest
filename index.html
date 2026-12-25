@@ -55,7 +55,7 @@
     button, input, textarea, select { font: inherit; }
 
     .app {
-      width: min(1480px, calc(100vw - 28px));
+      width: 95%;
       margin: 0 auto;
       padding: 24px 0 42px;
     }
@@ -107,8 +107,6 @@
       grid-template-columns: minmax(420px, 1fr);
       gap: 18px;
       align-items: start;
-      max-width: min(1180px, 100%);
-      margin: 0 auto;
     }
 
     @media (max-width: 1120px) {
@@ -283,13 +281,16 @@
       font-size: .82rem;
     }
 
-    .font-choice select {
+    .font-choice select,
+    .font-choice input {
       width: auto;
       padding: 0 4px;
       border: 0;
       background: transparent;
       color: inherit;
     }
+
+    .font-choice input { width: 4em; border: 1px solid rgba(255,255,255,.3); border-radius: 6px; background: rgba(0,0,0,.3); }
 
     .font-choice option { background: #101827; color: #fff; }
 
@@ -331,7 +332,7 @@
 
     .scene {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(240px, 38%);
+      grid-template-columns: minmax(0, 1fr) minmax(240px, 42%);
       gap: 18px;
       align-items: start;
     }
@@ -1706,6 +1707,9 @@
                 <option value="Comic Sans MS">Comic Sans</option>
                 <option value="OpenDyslexic">OpenDyslexic</option>
               </select>
+            </label>
+            <label class="pill font-choice">Size
+              <input id="appFontSize" type="number" min="10" max="32" step="1" title="Font size in pixels (10-32). Leave empty for the default." />
             </label>
           </div>
         </div>
@@ -10004,6 +10008,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     // The font belongs to the reader, so it is kept apart from the story and its exports.
     const APP_FONT_STORAGE_KEY = "infiniteQuestFont.v1";
+    const APP_FONT_SIZE_STORAGE_KEY = "infiniteQuestFontSize.v1";
 
     function applyAppFont(font = "") {
       const select = $("appFont");
@@ -10013,7 +10018,22 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       else document.documentElement.style.removeProperty("--app-font");
     }
 
+    // App text is sized in rem, so the root size scales all of it. An empty size means the browser default.
+    function applyAppFontSize(value = "") {
+      const size = Number(value) ? Math.min(32, Math.max(10, Number(value))) : "";
+      document.documentElement.style.fontSize = size ? `${size}px` : "";
+      $("appFontSize").value = size || Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize));
+      return size;
+    }
+
     function initAppFont() {
+      let savedSize = "";
+      try { savedSize = localStorage.getItem(APP_FONT_SIZE_STORAGE_KEY) || ""; } catch (_) {}
+      applyAppFontSize(savedSize);
+      $("appFontSize").addEventListener("change", event => {
+        const size = applyAppFontSize(event.target.value);
+        try { localStorage.setItem(APP_FONT_SIZE_STORAGE_KEY, size); } catch (_) {}
+      });
       try { applyAppFont(localStorage.getItem(APP_FONT_STORAGE_KEY) || ""); } catch (_) {}
       $("appFont").addEventListener("change", event => {
         applyAppFont(event.target.value);
