@@ -14179,20 +14179,67 @@ SVG requirements:
       toast(`Candidate ${index + 1} selected for Turn ${turn.turnNumber}.`);
     }
 
+    let openRouterImageCapabilitiesPromise = null;
+
+    // Maps image model IDs to the request fields each one supports.
+    async function loadOpenRouterImageCapabilities() {
+      openRouterImageCapabilitiesPromise ||= (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const res = await fetch("https://openrouter.ai/api/v1/images/models", { signal: controller.signal });
+          if (!res.ok) throw new Error(`Image model details failed (${res.status}).`);
+          const models = (await res.json()).data || [];
+          return new Map(models.map(model => [String(model.id || "").toLowerCase(), model.supported_parameters || {}]));
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      try {
+        return await openRouterImageCapabilitiesPromise;
+      } catch (err) {
+        openRouterImageCapabilitiesPromise = null;
+        console.warn("Image model details are unavailable; using the model's default image size.", err);
+        return new Map();
+      }
+    }
+
+    // Providers may reject sizes they do not support, so only send supported values.
+    async function openRouterImageSizingFields(modelId) {
+      const supported = (await loadOpenRouterImageCapabilities()).get(String(modelId).toLowerCase());
+      if (!supported) return {};
+      const fields = {};
+      const aspectRatio = state.settings.imageAspectRatio || "3:2";
+      if (supported.aspect_ratio?.values?.includes(aspectRatio)) fields.aspect_ratio = aspectRatio;
+      // Use the largest supported size up to the chosen one, or else the smallest available.
+      const pixels = tier => /K$/i.test(tier) ? parseFloat(tier) * 1024 : Number(tier);
+      const wanted = pixels(state.settings.imageSize || "1K");
+      const tiers = (supported.resolution?.values || []).filter(tier => pixels(tier) > 0).sort((a, b) => pixels(a) - pixels(b));
+      const resolution = tiers.filter(tier => pixels(tier) <= wanted).pop() || tiers[0];
+      if (resolution) fields.resolution = resolution;
+      return fields;
+    }
+
     async function callOpenRouterImage(prompt) {
       const key = state.settings.apiKey.trim();
-      const payload = {
-        model: state.settings.imageModel || DEFAULT_IMAGE_MODEL,
-        messages: [{ role: "user", content: prompt }],
-        modalities: ["image"],
-        stream: false,
-        image_config: {
-          aspect_ratio: state.settings.imageAspectRatio || "3:2",
-          image_size: state.settings.imageSize || "1K"
-        }
-      };
+      const model = state.settings.imageModel || DEFAULT_IMAGE_MODEL;
+      // OpenRouter's own router models (openrouter/auto) only exist on chat completions.
+      const usesChatEndpoint = /^openrouter\//i.test(model);
+      const payload = usesChatEndpoint
+        ? {
+            model,
+            messages: [{ role: "user", content: prompt }],
+            modalities: ["image"],
+            stream: false,
+            image_config: {
+              aspect_ratio: state.settings.imageAspectRatio || "3:2",
+              image_size: state.settings.imageSize || "1K"
+            }
+          }
+        : { model, prompt, ...await openRouterImageSizingFields(model) };
       addCommunityPlayerToOpenRouterPayload(payload, key);
-      const res = await withLlmResponseWait(() => fetch("https://openrouter.ai/api/v1/chat/completions", {
+      const endpoint = usesChatEndpoint ? "chat/completions" : "images";
+      const res = await withLlmResponseWait(() => fetch(`https://openrouter.ai/api/v1/${endpoint}`, {
         method: "POST",
         headers: {
           "Authorization": `Bearer ${key}`,
@@ -14223,6 +14270,9 @@ SVG requirements:
     }
 
     function extractImageUrl(data) {
+      const generated = data?.data?.[0];
+      if (generated?.b64_json) return `data:${generated.media_type || "image/png"};base64,${generated.b64_json}`;
+      if (generated?.url) return generated.url;
       const msg = data?.choices?.[0]?.message || {};
       const image = msg.images?.[0];
       if (image?.image_url?.url) return image.image_url.url;
