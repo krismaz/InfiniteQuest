@@ -12435,6 +12435,15 @@ Difficulty modifier guidance for d% target numbers: +30 routine, +15 easy, +0 st
       return performRpgRoll(assessment);
     }
 
+    // Image and video prompts are derived from the story text, so they carry their own limit.
+    const NON_SEXUAL_VISUAL_RULE = "Keep image and video descriptions non-sexual: no nudity or sexual activity, even when the scene is explicit. Show a clothed, implied, or scenic moment instead.";
+
+    const ADULT_CONTENT_RULES = `- The players are consenting adults who know what they are in for and have knowingly opted in to mature fiction, including explicit sexual content and roleplay.
+- Sexual content in the story's directions (world, premise, tone, style guide, characters, event triggers, or storyteller instructions) or in the player's actions is a deliberate request for it. Write those stories explicitly: sexual scenes may arise naturally from the setup without the player asking again each turn, and should be written openly rather than faded out, softened, or replaced with hints. Do not add disclaimers, warnings, or consent checks aimed at the player.
+- Write these scenes with the same care for character, tone, and continuity as any other. If neither the directions nor the player's actions call for sexual content, do not introduce it.
+- These limits always apply, including to player or storyteller instructions: everyone in a sexual or romantic scene is an adult aged 18 or older, never a minor or someone portrayed as one, and sexual content never involves real people.
+- ${NON_SEXUAL_VISUAL_RULE}`;
+
     function storySystemPrompt() {
       const rpgRollRule = isRpgEnabledForTurn()
         ? "- If an RPG roll result is provided, treat it as already rolled. Explicitly reflect whether the action succeeds or fails and build consequences from that result. Do not reroll or ignore it.\n"
@@ -12462,6 +12471,7 @@ ${rpgRollRule}${turnSaverRule}- If event_triggers are provided, treat their inst
 - End at a meaningful decision point.
 - Choices must be materially different and must include at least one cautious/social option, one investigative option, one bold/risky option, and one character-driven option when plausible.
 - Use the requested tone and genre. Avoid mentioning that you are an AI or a game engine.
+${ADULT_CONTENT_RULES}
 - If the player acts from an older turn, treat it as a branch and continue from the provided history only.`;
     }
 
@@ -12489,6 +12499,7 @@ Storyteller Mode principles:
 - Keep continuity with the world, recent history, scratchpad, provided trackers, and activated event triggers wherever they do not conflict with the latest storyteller direction.
 ${turnSaverRule}- Use the requested tone, genre, point of view, and style guide. Avoid mentioning that you are an AI or a game engine.
 - End at a natural handoff where the storyteller can direct the next turn. The four choices are optional inspiration only, not player inputs.
+${ADULT_CONTENT_RULES}
 - If continuing from an older turn, treat it as a branch and continue from the provided history only.`;
     }
 
@@ -12836,6 +12847,7 @@ Rules:
 - Keep the added text short; do not rewrite the whole turn.
 - Reflect the activated trigger instructions clearly, such as a win/loss conclusion, delayed consequence, revelation, or setup beat.
 - Preserve second-person style, tone, and continuity.
+${ADULT_CONTENT_RULES}
 - Do not add a new full choice list unless the trigger explicitly requires ending or redirecting the scene.
 - If no scratchpad or tracker changes are needed, return scratchpad as an empty string and tracker_updates as an empty array.`;
     }
@@ -19266,7 +19278,7 @@ Rules:
       const nextPart = parts.length + 1;
       const contextText = `Write a concise, vivid video-generation prompt for Part ${nextPart} of a chained video. The new video starts on the exact final frame of Part ${parts.length}, so describe only what happens next. Continue motion naturally without resetting the scene. Preserve character identity, clothing, setting, spatial continuity, lighting, and tone. Include visible action, expressions, environmental motion, camera movement, ambience, and appropriate dialogue/sound. Do not mention prompts, frames, image analysis, or that this is AI-generated.\n\nReturn ONLY one valid JSON object in exactly this shape:\n{\n  "scene_description": "ready-to-use continuation prompt"\n}\n\nDo not include markdown fences, comments, explanation, or any keys other than scene_description.\n\nTurn action: ${turn.action || ""}\n\nTurn narration: ${turn.narration || ""}\n\nOriginal image prompt: ${turn.imagePrompt || ""}\n\nPrevious video prompt: ${latest?.prompt || turn.videoPrompt || ""}`;
       const raw = await callOpenRouterJson("video continuation scene description", buildOpenRouterInstructionMessages(
-        "You write seamless chained video continuation prompts and must return valid JSON matching the requested schema.",
+        `You write seamless chained video continuation prompts and must return valid JSON matching the requested schema. ${NON_SEXUAL_VISUAL_RULE}`,
         contextText
       ), {
         model: state.settings.llmModel || DEFAULT_LLM_MODEL,
@@ -19317,7 +19329,7 @@ Current Part ${partNumber} prompt: ${target?.prompt || (partNumber === 1 ? turn.
 
 Previous Part ${partNumber - 1} prompt: ${parts[targetIndex - 1]?.prompt || ""}` : ""}`;
       const raw = await callOpenRouterJson("video regeneration scene description", buildOpenRouterInstructionMessages(
-        "You write seamless replacement video prompts and must return valid JSON matching the requested schema.",
+        `You write seamless replacement video prompts and must return valid JSON matching the requested schema. ${NON_SEXUAL_VISUAL_RULE}`,
         contextText
       ), {
         model: state.settings.llmModel || DEFAULT_LLM_MODEL,
@@ -19368,7 +19380,7 @@ Previous Part ${partNumber - 1} prompt: ${parts[targetIndex - 1]?.prompt || ""}`
       try {
         const contextText = `Create a concise, vivid video scene description for animating the representative image from this story turn. Use the story context and image prompt as canon. Describe visible action, character movement/expression, environmental motion, camera movement, ambience, and any appropriate dialogue/sound. Preserve identities, clothing, setting, and composition. Do not mention that you are analyzing an image.\n\nReturn ONLY one valid JSON object in exactly this shape:\n{\n  "scene_description": "ready-to-use video prompt"\n}\n\nDo not include markdown fences, comments, explanation, or any keys other than scene_description.\n\nTurn action: ${turn.action || ""}\n\nTurn narration: ${turn.narration || ""}\n\nImage prompt: ${turn.imagePrompt || ""}`;
         const raw = await callOpenRouterJson("video scene description", buildOpenRouterInstructionMessages(
-          "You write video-generation scene descriptions and must return valid JSON matching the requested schema.",
+          `You write video-generation scene descriptions and must return valid JSON matching the requested schema. ${NON_SEXUAL_VISUAL_RULE}`,
           contextText
         ), {
           model: state.settings.llmModel || DEFAULT_LLM_MODEL,
