@@ -4160,6 +4160,7 @@ const PawYAML = (() => {
       generatingTurn: false,
       pendingAction: "",
       streamingNarration: "",
+      pendingRoll: null,
       nanoGptLoad: { loading: false, error: "" },
       editingImageTurnId: null,
       editingResponseTurnId: null,
@@ -10172,6 +10173,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
               <span class="pill">${escapeHtml(!isStorytellerMode() && state.settings.useRpgStats && state.turns.length ? "RPG roll + story" : "Story")}</span>
             </div>
             <div class="action-tag"><strong>${pendingInputLabel}:</strong> ${escapeHtml(pending)}</div>
+            ${transientUi.streamingNarration ? renderRollCard(transientUi.pendingRoll) : ""}
             <div class="scene">
               <article class="narration" aria-busy="true">${transientUi.streamingNarration ? renderMarkdown(transientUi.streamingNarration) : `
                 <div class="skeleton skeleton-line skeleton-lg w-92"></div>
@@ -10407,6 +10409,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       transientUi.generatingTurn = true;
       transientUi.pendingAction = String(action || "").trim();
       transientUi.streamingNarration = "";
+      transientUi.pendingRoll = null;
       scrollViewportToTop();
       renderStory();
       renderChoices();
@@ -10416,6 +10419,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       transientUi.generatingTurn = false;
       transientUi.pendingAction = "";
       transientUi.streamingNarration = "";
+      transientUi.pendingRoll = null;
     }
 
     // Reads the "narration" string out of story JSON that may still be arriving.
@@ -10455,8 +10459,14 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       streamingNarrationFrame = requestAnimationFrame(() => {
         streamingNarrationFrame = 0;
         if (!transientUi.generatingTurn || !transientUi.streamingNarration) return;
-        const article = $("storyArea")?.querySelector(".loading-card article.narration");
-        if (article) article.innerHTML = renderMarkdown(transientUi.streamingNarration);
+        const card = $("storyArea")?.querySelector(".loading-card");
+        const article = card?.querySelector("article.narration");
+        if (!article) return;
+        // The roll appears together with the first text.
+        if (transientUi.pendingRoll && !card.querySelector(".roll-card")) {
+          card.querySelector(".scene").insertAdjacentHTML("beforebegin", renderRollCard(transientUi.pendingRoll));
+        }
+        article.innerHTML = renderMarkdown(transientUi.streamingNarration);
       });
     }
 
@@ -14733,6 +14743,7 @@ SVG requirements:
           toast("Action cancelled before the RPG roll.");
           return;
         }
+        transientUi.pendingRoll = roll;
         cancelPendingAiHordeJobsForTurns(branchResult.pendingAiHordeCancellationTurns);
         branchResult.pendingAiHordeCancellationTurns.forEach(discardVideoSessionDataForTurn);
         void deleteIndexedDbMediaForTurns(branchResult.pendingAiHordeCancellationTurns);
