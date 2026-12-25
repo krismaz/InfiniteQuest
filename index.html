@@ -132,6 +132,8 @@
     .row.wrap { flex-wrap: wrap; }
     .grow { flex: 1 1 auto; }
     .mini { font-size: .82rem; color: var(--dim); }
+    .output-token-display:empty { display: none; }
+    .output-token-display.over-reference { color: var(--gold); }
     .dim { color: var(--dim); }
 
     .field-label-row {
@@ -1697,6 +1699,7 @@
           <label id="storytellerInstructionsLabel" class="hidden">Storyteller instructions
             <textarea id="storytellerInstructions" placeholder="Describe exactly what happens next, including events, outcomes, revelations, dialogue, or scene direction..."></textarea>
           </label>
+          <div id="outputTokenDisplay" class="mini output-token-display" aria-live="polite"></div>
           <div class="row wrap">
             <button id="btnTakeAction" class="primary">➜ Take action</button>
             <button id="btnPrev">← Previous turn</button>
@@ -1814,25 +1817,6 @@
     </div>
   </dialog>
   <input id="videoZipImportFile" type="file" accept=".zip,application/zip" class="hidden" />
-
-  <dialog id="responseCapOfferDialog" class="world-gen-dialog app-dialog getting-started-dialog">
-    <div class="world-gen-card">
-      <div class="dialog-header">
-        <div>
-          <h3>Response reached the 6,000-token limit</h3>
-          <p class="mini">This story response was too long to finish within the current maximum story-response limit.</p>
-        </div>
-      </div>
-      <div class="world-gen-box stack">
-        <p>Would you like to turn on <strong>Use the model's maximum response token cap</strong>?</p>
-        <p class="mini">If enabled, future story requests can use the maximum completion-token cap reported by OpenRouter for the active model route. You can change this setting at any time in <strong>World Set Up → Advanced General Features</strong>.</p>
-      </div>
-      <div class="row wrap dialog-actions">
-        <button id="btnResponseCapOfferNo" type="button">No</button>
-        <button id="btnResponseCapOfferYes" class="primary" type="button">Yes, turn it on</button>
-      </div>
-    </div>
-  </dialog>
 
   <dialog id="gettingStartedDialog" class="world-gen-dialog app-dialog getting-started-dialog">
     <div class="world-gen-card">
@@ -2222,7 +2206,7 @@
               <p class="mini">Optional controls for turn input, prompt context, and LLM request usage.</p>
               <label class="checkline"><input id="enableStorytellerMode" type="checkbox" /> Enable storyteller mode (grays out the player action box and adds a storyteller box where the player can dictate what happens each turn)</label>
               <label class="checkline"><input id="disableTextTruncation" type="checkbox" /> Disable text truncation (by default, text sent to the LLM, such as past turns, is truncated. This saves tokens, but details can sometimes be lost. Disabling truncation provides fuller context to the LLM at the cost of increased token usage)</label>
-              <label class="checkline"><input id="useModelResponseTokenCap" type="checkbox" /> Use the model's maximum response token cap (always used for Nemotron and openrouter/free story routes; for other models, skips the normal 2,600 → 4,000 → 6,000 ramp. With fallbacks, the smallest reported route cap is used; if no cap is reported, 6,000 tokens is used)</label>
+              <label class="checkline"><input id="useModelResponseTokenCap" type="checkbox" /> Use the model's maximum response token cap (always used for Nemotron and openrouter/free story routes; for other models, skips the normal 2,600 → 4,000 → no limit ramp. With fallbacks, the smallest reported route cap is used; if no cap is reported, no limit is sent)</label>
               <label id="llmAssistedJsonRepairLabel" class="checkline"><input id="llmAssistedJsonRepair" type="checkbox" /> LLM-assisted JSON Repair (if structured output remains malformed, send the broken JSON back to the LLM with compact request context and ask it to repair/complete it once; also try this recovery before rejecting a story that still hits its response-token limit; disabled by Turn Saver Mode)</label>
               <label class="checkline"><input id="turnSaverMode" type="checkbox" /> Turn Saver Mode (disables most advanced features and ensures that only one prompt is sent per turn to reduce usage)</label>
               <label class="checkline"><input id="addContinueNarrationButton" type="checkbox" /> Add Continue Narration Button (adds a Continue Narration button that advances the story naturally without requiring a player action, using storyteller-style continuation for that turn)</label>
@@ -4043,7 +4027,10 @@ const PawYAML = (() => {
     const PROMPT_PROPORTIONAL_MAX_SCALE = 4096;
     const DEFAULT_STORY_OUTPUT_TOKENS = 2600;
     const EXPANDED_STORY_OUTPUT_TOKENS = 4000;
-    const MAX_STORY_OUTPUT_TOKENS = 6000;
+    // Final step of the story output ramp: no app-side limit. Requests at this budget
+    // omit max_tokens so the provider's own completion limit applies. A finite integer
+    // is used (not Infinity) so the saved budget survives JSON serialization.
+    const MAX_STORY_OUTPUT_TOKENS = Number.MAX_SAFE_INTEGER;
     // Non-story helper reasoning policy for Nemotron-like routes.
     // - Below 2000 tokens: reasoning none.
     // - Above 2000 through 2600: raise the normal helper attempt to 4000 and keep reasoning low.
@@ -4053,6 +4040,8 @@ const PawYAML = (() => {
     const NEMOTRON_SHORT_HELPER_POLICY_MAX_TOKENS = 2600;
     const NEMOTRON_NO_REASONING_HELPER_MIN_TOKENS = 3000;
     const NEMOTRON_NO_REASONING_HELPER_MAX_TOKENS = 8000;
+    // Display-only marker for the output token counter; it does not limit requests.
+    const OUTPUT_TOKEN_DISPLAY_REFERENCE = 6000;
     const CONTINUE_NARRATION_INSTRUCTION = "Continue the story naturally from where it left off.";
 
     const MEMORY_FIRST_COMPRESS_TURN_COUNT = 8;
@@ -4645,7 +4634,7 @@ const PawYAML = (() => {
 
     function copyOpenRouterMetadata(source, target) {
       if (!source || !target || typeof source !== "object" || typeof target !== "object") return target;
-      ["__openrouterModel", "__openrouterRequestedModels", "__openrouterModelSelections"].forEach(key => {
+      ["__openrouterModel", "__openrouterRequestedModels", "__openrouterModelSelections", "__openrouterOutputTokens", "__openrouterReasoningTokens"].forEach(key => {
         if (!(key in source)) return;
         try {
           Object.defineProperty(target, key, { value: source[key], enumerable: false, configurable: true });
@@ -6180,7 +6169,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         target.settings.addContinueNarrationButton = !!target.settings.addContinueNarrationButton;
         target.settings.useModelResponseTokenCap = !!target.settings.useModelResponseTokenCap;
         const savedStoryOutputBudget = Number(target.settings.lengthExpandedStoryOutputTokens || 0);
-        target.settings.lengthExpandedStoryOutputTokens = savedStoryOutputBudget >= MAX_STORY_OUTPUT_TOKENS
+        target.settings.lengthExpandedStoryOutputTokens = savedStoryOutputBudget > EXPANDED_STORY_OUTPUT_TOKENS
           ? MAX_STORY_OUTPUT_TOKENS
           : (savedStoryOutputBudget >= EXPANDED_STORY_OUTPUT_TOKENS ? EXPANDED_STORY_OUTPUT_TOKENS : 0);
         target.settings.lengthExpandedStoryOutputSettingsSignature = String(target.settings.lengthExpandedStoryOutputSettingsSignature || "");
@@ -7041,7 +7030,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
 
     function normalizedLengthExpandedStoryOutputBudget(value = 0) {
       const budget = Number(value || 0);
-      if (budget >= MAX_STORY_OUTPUT_TOKENS) return MAX_STORY_OUTPUT_TOKENS;
+      if (budget > EXPANDED_STORY_OUTPUT_TOKENS) return MAX_STORY_OUTPUT_TOKENS;
       if (budget >= EXPANDED_STORY_OUTPUT_TOKENS) return EXPANDED_STORY_OUTPUT_TOKENS;
       return 0;
     }
@@ -7924,14 +7913,20 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     function attachOpenRouterModelMetadata(parsed, data, requestInfo = {}) {
       if (!parsed || typeof parsed !== "object") return parsed;
       const usedModel = openRouterResponseModelName(data, requestInfo.expanded?.[0] || requestInfo.model || "");
+      const outputTokens = Math.max(0, Number(data?.usage?.completion_tokens) || 0);
+      const reasoningTokens = Math.max(0, Number(data?.usage?.completion_tokens_details?.reasoning_tokens) || 0);
       try {
         Object.defineProperties(parsed, {
+          __openrouterOutputTokens: { value: outputTokens, enumerable: false },
+          __openrouterReasoningTokens: { value: reasoningTokens, enumerable: false },
           __openrouterModel: { value: usedModel, enumerable: false },
           __openrouterRequestedModels: { value: uniqueModelIds(requestInfo.expanded || requestInfo.requested || []), enumerable: false },
           __openrouterModelSelections: { value: uniqueModelIds(requestInfo.requested || []), enumerable: false }
         });
       } catch (_) {
         parsed.__openrouterModel = usedModel;
+        parsed.__openrouterOutputTokens = outputTokens;
+        parsed.__openrouterReasoningTokens = reasoningTokens;
         parsed.__openrouterRequestedModels = uniqueModelIds(requestInfo.expanded || requestInfo.requested || []);
         parsed.__openrouterModelSelections = uniqueModelIds(requestInfo.requested || []);
       }
@@ -9719,6 +9714,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     function renderAll() {
       renderStory();
       renderChoices();
+      renderOutputTokenDisplay();
       renderDefaultTriggers();
       renderEventTriggers();
       renderTrackers();
@@ -9733,6 +9729,28 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       updateTurnSaverModeUi();
       updateManualRpgSelectionUi();
       updateVideoFeatureAvailability();
+    }
+
+    function renderOutputTokenDisplay() {
+      const display = $("outputTokenDisplay");
+      if (!display) return;
+      const turn = viewedTurn();
+      const tokens = Number(turn?.llmModelInfo?.outputTokens) || 0;
+      const reasoning = Number(turn?.llmModelInfo?.reasoningTokens) || 0;
+      const reference = OUTPUT_TOKEN_DISPLAY_REFERENCE;
+      const isOver = tokens > reference;
+      display.classList.toggle("over-reference", isOver);
+      if (!turn) {
+        display.textContent = "";
+      } else if (!tokens) {
+        display.textContent = `Turn ${turn.turnNumber} output: token count not available`;
+      } else {
+        const reasoningText = reasoning ? ` (including ${reasoning.toLocaleString()} reasoning)` : "";
+        const comparison = isOver
+          ? `${(tokens - reference).toLocaleString()} above the old ${reference.toLocaleString()} limit`
+          : `within the old ${reference.toLocaleString()} limit`;
+        display.textContent = `Turn ${turn.turnNumber} output: ${tokens.toLocaleString()} tokens${reasoningText} · ${comparison}`;
+      }
     }
 
     function renderRollCard(roll) {
@@ -10865,65 +10883,6 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       return err;
     }
 
-    let responseCapOfferDeclinedForTitle = null;
-
-    function currentStoryTitleForResponseCapOffer() {
-      return String(state.world?.title || $("worldTitle")?.value || "").trim();
-    }
-
-    function resetResponseCapOfferSuppression() {
-      responseCapOfferDeclinedForTitle = null;
-    }
-
-    function shouldOfferModelResponseTokenCapForError(err) {
-      if (!err?.isModelStoryLengthError || state.settings?.useModelResponseTokenCap) return false;
-      const activeStoryModels = [state.settings?.llmModel || "", ...configuredFallbackLlmModels(state.settings?.llmModel || "")];
-      if (activeStoryModels.some(isNemotronModelId)) return false;
-      const limit = Math.max(0, Number(err.openRouterRequestedMaxTokens) || 0);
-      if (limit !== MAX_STORY_OUTPUT_TOKENS) return false;
-      const title = currentStoryTitleForResponseCapOffer();
-      return responseCapOfferDeclinedForTitle !== title;
-    }
-
-    function closeResponseCapOfferDialog() {
-      const dialog = $("responseCapOfferDialog");
-      try { if (dialog?.open) dialog.close(); } catch (_) {}
-    }
-
-    function declineModelResponseTokenCapOffer() {
-      responseCapOfferDeclinedForTitle = currentStoryTitleForResponseCapOffer();
-      closeResponseCapOfferDialog();
-      toast("Kept the 6,000-token story-response limit. This prompt will not appear again for this story unless its title changes or another story is loaded.", 6500);
-    }
-
-    function acceptModelResponseTokenCapOffer() {
-      state.settings ||= {};
-      state.settings.useModelResponseTokenCap = true;
-      if ($("useModelResponseTokenCap")) $("useModelResponseTokenCap").checked = true;
-      resetResponseCapOfferSuppression();
-      saveState();
-      closeResponseCapOfferDialog();
-      toast("Use the model's maximum response token cap is now enabled. You can change it at any time in World Set Up → Advanced General Features.", 7500);
-    }
-
-    function showModelResponseTokenCapOffer() {
-      const dialog = $("responseCapOfferDialog");
-      if (!dialog || typeof dialog.showModal !== "function") {
-        const enabled = window.confirm("This story response reached the 6,000-token limit. Turn on ‘Use the model's maximum response token cap’ for future turns? You can change this setting at any time in World Set Up → Advanced General Features.");
-        if (enabled) acceptModelResponseTokenCapOffer();
-        else declineModelResponseTokenCapOffer();
-        return;
-      }
-      try {
-        if (dialog.open) dialog.close();
-        dialog.showModal();
-      } catch (_) {
-        const enabled = window.confirm("This story response reached the 6,000-token limit. Turn on ‘Use the model's maximum response token cap’ for future turns? You can change this setting at any time in World Set Up → Advanced General Features.");
-        if (enabled) acceptModelResponseTokenCapOffer();
-        else declineModelResponseTokenCapOffer();
-      }
-    }
-
     function modelStoryOutputLengthError(maxTokens = MAX_STORY_OUTPUT_TOKENS, options = {}) {
       const limit = Math.max(1, Number(maxTokens) || MAX_STORY_OUTPUT_TOKENS);
       const repairAttempted = !!options.repairAttempted;
@@ -10936,7 +10895,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       } else if (!state.settings?.llmAssistedJsonRepair) {
         detail = " You can enable LLM-assisted JSON Repair in Model Settings to let the app try to recover a partial response before rejecting it.";
       }
-      const err = new Error(`The model ran out of response tokens at the ${limit.toLocaleString()}-token limit, so this turn was rejected instead of saving a partial story, scratchpad, or tracker update.${detail}`);
+      const limitText = limit >= MAX_STORY_OUTPUT_TOKENS ? "provider's own response limit" : `${limit.toLocaleString()}-token limit`;
+      const err = new Error(`The model ran out of response tokens at the ${limitText}, so this turn was rejected instead of saving a partial story, scratchpad, or tracker update.${detail}`);
       err.isModelStoryLengthError = true;
       err.openRouterFinishReason = "length";
       err.openRouterRequestedMaxTokens = limit;
@@ -10998,7 +10958,9 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       const repairOptions = {
         ...options,
         temperature: 0,
-        max_tokens: Math.min(8000, Math.max(1600, originalMax, estimatedRepairTokens))
+        max_tokens: originalMax >= MAX_STORY_OUTPUT_TOKENS
+          ? originalMax
+          : Math.min(8000, Math.max(1600, originalMax, estimatedRepairTokens))
       };
       delete repairOptions.json_retries;
       delete repairOptions.no_content_retries;
@@ -11125,7 +11087,11 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       }
 
       const contextLimit = promptContextLimitTokensForModels(modelRequest.expanded || [modelRequest.model]);
-      const requestedOutputTokens = Math.max(0, Number(options.max_tokens ?? 1200) || 0);
+      const rawRequestedOutputTokens = Math.max(0, Number(options.max_tokens ?? 1200) || 0);
+      // With no output limit there is no fixed amount to reserve, so only keep a
+      // normal story's worth of room when sizing the prompt.
+      const hasNoOutputLimit = rawRequestedOutputTokens >= MAX_STORY_OUTPUT_TOKENS;
+      const requestedOutputTokens = hasNoOutputLimit ? EXPANDED_STORY_OUTPUT_TOKENS : rawRequestedOutputTokens;
       const fullMessages = messages.build({ mode: "full", scale: 1 });
       const fullEstimatedTokens = estimateMessageTokensFromCharacters(fullMessages);
 
@@ -11136,7 +11102,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       // scale to 0x, which blanked world fields, tracker text, actions, and memory.
       // Preserve the complete prompt whenever it can fit, and reduce max_tokens only
       // enough to leave room for that prompt plus the existing safety margin.
-      if (state.settings?.useModelResponseTokenCap) {
+      if (state.settings?.useModelResponseTokenCap && !hasNoOutputLimit) {
         const maxOutputTokensWithFullPrompt = Math.max(0, contextLimit - fullEstimatedTokens - PROMPT_CONTEXT_SAFETY_TOKENS);
         if (maxOutputTokensWithFullPrompt >= 1) {
           const contextAdjustedMaxTokens = Math.max(1, Math.min(requestedOutputTokens || 1, maxOutputTokensWithFullPrompt));
@@ -11209,9 +11175,10 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       }
       const payload = {
         messages,
-        temperature: options.temperature ?? Number(state.settings.temperature ?? 0.85),
-        max_tokens: options.max_tokens ?? 1200
+        temperature: options.temperature ?? Number(state.settings.temperature ?? 0.85)
       };
+      const requestedMaxTokens = options.max_tokens ?? 1200;
+      if (requestedMaxTokens < MAX_STORY_OUTPUT_TOKENS) payload.max_tokens = requestedMaxTokens;
       if (modelRequest.useModelsPayload) {
         payload.models = modelRequest.expanded;
       } else {
@@ -11260,19 +11227,19 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       const choice = data?.choices?.[0] || null;
       const content = choice?.message?.content;
       const finishReason = String(choice?.finish_reason || choice?.native_finish_reason || "").trim().toLowerCase();
-      const responseMaxTokens = Math.max(1, Number(payload.max_tokens) || 1);
+      const responseMaxTokens = Math.max(1, Number(requestedMaxTokens) || 1);
       if (finishReason === "length" && options.persist_length_output_budget) {
         const storyMaximum = storyOutputBudgetCeiling(modelRequest);
         const usingModelReportedCap = state.settings?.useModelResponseTokenCap || modelRequestIncludesNemotron(modelRequest);
         if (!usingModelReportedCap && responseMaxTokens < storyMaximum) {
           const nextBudget = nextStoryOutputBudgetAfterLength(responseMaxTokens, storyMaximum);
-          console.warn(`[Infinite Quest] ${label} hit the ${responseMaxTokens}-token output limit; future story turns will use a ${nextBudget}-token output budget until Model Settings change.`);
+          console.warn(`[Infinite Quest] ${label} hit the ${responseMaxTokens}-token output limit; future story turns will use ${nextBudget >= MAX_STORY_OUTPUT_TOKENS ? "no output limit" : `a ${nextBudget}-token output budget`} until Model Settings change.`);
           enableLengthExpandedStoryOutputBudget(nextBudget);
         } else {
-          const source = usingModelReportedCap && modelRequestMaxCompletionTokenCap(modelRequest) > 0
-            ? "model-reported maximum"
-            : "maximum story output";
-          console.warn(`[Infinite Quest] ${label} hit the ${source} limit of ${storyMaximum.toLocaleString()} tokens.`);
+          const source = storyMaximum >= MAX_STORY_OUTPUT_TOKENS
+            ? "provider's own output limit"
+            : `model-reported maximum limit of ${storyMaximum.toLocaleString()} tokens`;
+          console.warn(`[Infinite Quest] ${label} hit the ${source}.`);
         }
       }
       if (!content) {
@@ -11289,7 +11256,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         // safe to commit, even if provider-side response healing made the partial
         // JSON syntactically valid. Force it through the length-recovery path.
         if (finishReason === "length" && enforceNemotronSchema) {
-          const incompleteError = modelJsonError(new Error(`The story response reached its ${responseMaxTokens}-token output limit.`), content);
+          const incompleteError = modelJsonError(new Error(`The story response reached its output token limit.`), content);
           incompleteError.openRouterFinishReason = "length";
           incompleteError.openRouterRequestedMaxTokens = responseMaxTokens;
           throw incompleteError;
@@ -11335,11 +11302,11 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
           const persistedBudget = persistedLengthExpandedStoryOutputBudget();
           const reportedCap = modelRequestMaxCompletionTokenCap(modelRequest);
           const reason = (state.settings?.useModelResponseTokenCap || modelRequestIncludesNemotron(modelRequest))
-            ? (reportedCap > 0 ? "Use Model Response Token Cap is enabled" : "Use Model Response Token Cap is enabled and no route-wide cap metadata is available, so the legacy 6,000-token ceiling is used immediately")
+            ? (reportedCap > 0 ? "Use Model Response Token Cap is enabled" : "Use Model Response Token Cap is enabled and no route-wide cap metadata is available, so no output limit is sent")
             : (persistedBudget >= effectiveBudget
               ? "a previous story response hit finish_reason=length"
               : "a Nemotron model is present in the active model route");
-          console.debug(`[Infinite Quest] Setting story output budget from ${requestedBudget} to ${effectiveBudget} tokens because ${reason}.`);
+          console.debug(`[Infinite Quest] Setting story output budget from ${requestedBudget} tokens to ${effectiveBudget >= MAX_STORY_OUTPUT_TOKENS ? "no limit" : `${effectiveBudget} tokens`} because ${reason}.`);
         }
         budgetedOptions = { ...options, __resolvedModelRequest: modelRequest, max_tokens: effectiveBudget };
       } else if (NEMOTRON_LONG_RESPONSE_SCHEMAS[options.nemotron_long_response]) {
@@ -11436,7 +11403,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
               const repairFloor = atMaximumStoryBudget
                 ? maximumStoryBudget
                 : nextStoryOutputBudgetAfterLength(lengthBudget, maximumStoryBudget);
-              console.warn(`[Infinite Quest] ${label} hit finish_reason=length at ${lengthBudget} tokens; attempting one LLM-assisted JSON repair with at least ${repairFloor} output tokens.`);
+              console.warn(`[Infinite Quest] ${label} hit finish_reason=length; attempting one LLM-assisted JSON repair with ${repairFloor >= MAX_STORY_OUTPUT_TOKENS ? "no output limit" : `at least ${repairFloor} output tokens`}.`);
               try {
                 return await attemptLlmAssistedJsonRepair(label, prepared.messages, err.malformedJsonText, {
                   ...preparedOptions,
@@ -14093,7 +14060,9 @@ SVG requirements:
         llmModelInfo: {
           used: String(raw.__openrouterModel || "").trim(),
           requested: uniqueModelIds(raw.__openrouterRequestedModels || []),
-          selections: uniqueModelIds(raw.__openrouterModelSelections || [])
+          selections: uniqueModelIds(raw.__openrouterModelSelections || []),
+          outputTokens: Number(raw.__openrouterOutputTokens) || 0,
+          reasoningTokens: Number(raw.__openrouterReasoningTokens) || 0
         },
         scratchpadSnapshot: String(raw.scratchpad || state.scratchpad || ""),
         trackersSnapshot: deepClone(state.trackers),
@@ -14296,10 +14265,8 @@ SVG requirements:
         clearGenerationTransition();
         renderAll();
         console.error(err);
-        const offeredResponseCap = shouldOfferModelResponseTokenCapForError(err);
-        if (!err?.isCommunityDailyLimitError && !offeredResponseCap) toast(err.message || String(err), 9000);
+        if (!err?.isCommunityDailyLimitError) toast(err.message || String(err), 9000);
         setBusy(false);
-        if (offeredResponseCap) showModelResponseTokenCapOffer();
       } finally {
         hideLlmWaitIndicator();
       }
@@ -16529,7 +16496,6 @@ ${missingList}`,
     function importWorld(file) {
       const reader = new FileReader();
       reader.onload = () => {
-        resetResponseCapOfferSuppression();
         try {
           const imported = parseJsonTextForImport(reader.result);
           const kind = worldImportSourceKind(imported);
@@ -19720,13 +19686,6 @@ Previous Part ${partNumber - 1} prompt: ${parts[targetIndex - 1]?.prompt || ""}`
           openVideoDialog(turn);
         }
       });
-      addClick("btnResponseCapOfferYes", acceptModelResponseTokenCapOffer);
-      addClick("btnResponseCapOfferNo", declineModelResponseTokenCapOffer);
-      $("responseCapOfferDialog")?.addEventListener("cancel", event => {
-        event.preventDefault();
-        declineModelResponseTokenCapOffer();
-      });
-      $("worldTitle")?.addEventListener("input", resetResponseCapOfferSuppression);
 
       const autosaveInputs = ["apiKey", "aiHordeApiKey", "llmModel", "llmModelCustom", "addFallbackModels", "fallbackLlmModel1", "fallbackLlmModel2", "imageModel", "imageModelCustom", "imageAspectRatio", "imageSize", "videoModel", "videoModelCustom", "videoDuration", "videoResolution", "videoAspectRatio", "videoGenerateAudio", "temperature", "worldTitle", "genre", "tone", "backgroundStory", "character", "premise", "firstAction", "rules", "suppressTriggers", "enableResponseEditing", "enableStorytellerMode", "addContinueNarrationButton", "betterMemoryManagement", "disableTextTruncation", "useModelResponseTokenCap", "llmAssistedJsonRepair", "turnSaverMode", "aiHordeQualityPreset", "aiHordeCandidates", "aiHordeSampler", "aiHordeSteps", "aiHordeCfgScale", "aiHordeKarras", "aiHordeHiresFix", "aiHordeModel", "aiHordeModelPreference", "aiHordeCustomModel", "aiHordeResolution", "aiHordeAspectRatio", "aiHordeCustomWidth", "aiHordeCustomHeight", "aiHordePostProcessing", "aiHordeNegativePrompt", "aiHordeEnhancePrompt", "aiHordeTrustedWorkers", "aiHordeSlowWorkers", "aiHordeValidatedBackends", "aiHordeShared", "aiHordeAllowNsfw", "aiHordeWorkerListMode", "aiHordeWorkerIds"];
       autosaveInputs.forEach(id => {
