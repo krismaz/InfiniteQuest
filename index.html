@@ -1066,12 +1066,12 @@
       background: rgba(7, 14, 24, .84);
     }
 
+    /* Same spacing as .story-area, so the text stays put when the turn finishes. */
     .loading-card {
       min-height: 460px;
-      border: 1px dashed rgba(255,255,255,.14);
-      border-radius: 18px;
-      background: rgba(255,255,255,.03);
-      padding: 16px;
+      display: grid;
+      gap: 18px;
+      align-content: start;
     }
 
     .skeleton {
@@ -10172,6 +10172,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
               <span class="pill"><span class="spinner"></span> Generating next turn</span>
               <span class="pill">${escapeHtml(!isStorytellerMode() && state.settings.useRpgStats && state.turns.length ? "RPG roll + story" : "Story")}</span>
             </div>
+            ${rpgStatsSummaryHtml()}
             <div class="action-tag"><strong>${pendingInputLabel}:</strong> ${escapeHtml(pending)}</div>
             ${transientUi.streamingNarration ? renderRollCard(transientUi.pendingRoll) : ""}
             <div class="scene">
@@ -10310,7 +10311,6 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         ${statsHtml}
         <div class="action-tag"><strong>${turnInputLabel}:</strong> ${escapeHtml(turn.action || "Begin")}</div>
         ${rollHtml}
-        ${modelResponseHtml}
         <div class="scene">
           <article class="narration">${renderMarkdown(turn.narration)}</article>
           <figure class="image-column">
@@ -10319,6 +10319,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
             ${captionHtml}
           </figure>
         </div>
+        ${modelResponseHtml}
         ${turn.imagePrompt ? `<details><summary>Image prompt</summary><div class="mini">${escapeHtml(turn.imagePrompt)}</div></details>` : ""}
       `;
       const renderedTurnVideo = area.querySelector('video[data-turn-video="true"]');
