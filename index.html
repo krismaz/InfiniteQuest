@@ -125,6 +125,9 @@
       overflow: hidden;
     }
 
+    /* "hidden" would stop the scene image from following the page as it scrolls. */
+    .panel.story-shell { overflow: clip; }
+
 
     .panel-body { padding: 16px; }
     .stack { display: grid; gap: 12px; }
@@ -12762,6 +12765,7 @@ Memory rules:
 - If imported_memory_guidance is provided, treat it as the world author's authoritative instructions for what to track and how to structure detail inside the four JSON fields, without changing the JSON shape itself.
 - Preserve important facts from any existing full history unless the latest turns clearly correct them.
 - Merge the provided turns into the full history; do not merely summarize those turns in isolation if existing full history is provided.
+- The players are consenting adults who have opted in to mature fiction. Record sexual and romantic events between adult characters plainly and accurately, like any other plot event: who was involved, what happened, what was agreed or refused, and how it changed the relationship. Do not leave them out, blur them into vague wording, or add judgement or warnings. Keep it factual and brief rather than retelling the scene.
 - Keep secrets and private continuity notes available to the story engine, but do not write future narration.
 - Be concise enough to remain useful as prompt context, but do not drop plot-relevant characters, setting facts, choices, or consequences.`;
     }
