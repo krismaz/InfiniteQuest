@@ -2197,7 +2197,7 @@
             <textarea id="rules" placeholder="E.g. second-person prose, meaningful consequences, no instant success, keep secrets until discovered..."></textarea>
           </label>
           <label class="checkline"><input id="enableResponseEditing" type="checkbox" /> Enable the editing of responses</label>
-          <label id="betterMemoryManagementLabel" class="checkline"><input id="betterMemoryManagement" type="checkbox" /> Better memory management (compress memory after 8 turns, then every 6 turns)</label>
+          <label id="betterMemoryManagementLabel" class="checkline"><input id="betterMemoryManagement" type="checkbox" /> Better memory management (compress memory after 8 turns, then every 6 turns, in the background after a new turn is written)</label>
           <summary id="btnToggleAdvancedGeneral" class="setup-toggle" role="button" tabindex="0" aria-expanded="false" aria-controls="advancedGeneralPanel">
             <span class="setup-toggle-caret" aria-hidden="true">▸</span>
             <span>Advanced General Features</span>
@@ -4047,6 +4047,8 @@ const PawYAML = (() => {
     const MEMORY_FIRST_COMPRESS_TURN_COUNT = 8;
     const MEMORY_SUBSEQUENT_COMPRESS_INTERVAL = 6;
     const MEMORY_RECENT_TURNS_AFTER_COMPRESSION = 6;
+    // Upper bound when a slow or failed background update leaves extra turns uncompressed.
+    const MEMORY_MAX_UNCOMPRESSED_TURNS_IN_PROMPT = 12;
     const DEFAULT_RECENT_TURNS_FOR_PROMPT = 10;
 
     const DEFAULT_STATE = {
@@ -4122,6 +4124,7 @@ const PawYAML = (() => {
     const transientUi = {
       generatingTurn: false,
       pendingAction: "",
+      streamingNarration: "",
       editingImageTurnId: null,
       editingResponseTurnId: null,
       specialKeyPresetAppliedForHash: "",
@@ -8996,7 +8999,10 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     }
 
     function recentHistoryTurnCountForPrompt() {
-      return shouldSendCompressedMemoryContext() ? MEMORY_RECENT_TURNS_AFTER_COMPRESSION : DEFAULT_RECENT_TURNS_FOR_PROMPT;
+      if (!shouldSendCompressedMemoryContext()) return DEFAULT_RECENT_TURNS_FOR_PROMPT;
+      // Compression runs in the background, so include every turn it has not covered yet.
+      const uncompressed = state.turns.length - Number(state.fullHistoryCompressedThroughTurn || 0);
+      return Math.min(MEMORY_MAX_UNCOMPRESSED_TURNS_IN_PROMPT, Math.max(MEMORY_RECENT_TURNS_AFTER_COMPRESSION, uncompressed));
     }
 
     function recentTurnsForPrompt(narrationLimit = PROMPT_LIMITS.narration) {
@@ -9006,10 +9012,6 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     function addCompressedMemoryContextForPrompt(promptPayload) {
       if (shouldSendCompressedMemoryContext()) promptPayload.full_history = compactFullHistoryForPrompt();
       return promptPayload;
-    }
-
-    function setFullHistoryCompressedThroughCurrentTurn() {
-      state.fullHistoryCompressedThroughTurn = state.turns.length;
     }
 
     function setTurnStateSnapshot(turn, scratchpad, trackers) {
@@ -9864,7 +9866,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
             </div>
             <div class="action-tag"><strong>${pendingInputLabel}:</strong> ${escapeHtml(pending)}</div>
             <div class="scene">
-              <article class="narration" aria-busy="true">
+              <article class="narration" aria-busy="true">${transientUi.streamingNarration ? renderMarkdown(transientUi.streamingNarration) : `
                 <div class="skeleton skeleton-line skeleton-lg w-92"></div>
                 <div class="skeleton skeleton-line w-100"></div>
                 <div class="skeleton skeleton-line w-92"></div>
@@ -9872,7 +9874,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
                 <div class="skeleton skeleton-line w-100"></div>
                 <div class="skeleton skeleton-line w-78"></div>
                 <div class="skeleton skeleton-line w-92"></div>
-                <div class="skeleton skeleton-line w-66"></div>
+                <div class="skeleton skeleton-line w-66"></div>`}
               </article>
               <figure class="image-column">
                 <div class="${imageWrapClass}"${imageWrapStyle}>${imageHtml}</div>
@@ -10097,6 +10099,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     function showGenerationTransition(action) {
       transientUi.generatingTurn = true;
       transientUi.pendingAction = String(action || "").trim();
+      transientUi.streamingNarration = "";
       scrollViewportToTop();
       renderStory();
       renderChoices();
@@ -10105,6 +10108,73 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
     function clearGenerationTransition() {
       transientUi.generatingTurn = false;
       transientUi.pendingAction = "";
+      transientUi.streamingNarration = "";
+    }
+
+    // Reads the "narration" string out of story JSON that may still be arriving.
+    // Quotes inside other JSON strings are escaped, so the key pattern cannot match there.
+    function extractPartialNarration(jsonText = "") {
+      const text = String(jsonText || "");
+      const match = /"narration"\s*:\s*"/.exec(text);
+      if (!match) return "";
+      const escapes = { n: "\n", t: "\t", r: "", b: "", f: "" };
+      let narration = "";
+      for (let i = match.index + match[0].length; i < text.length; i += 1) {
+        const char = text[i];
+        if (char === '"') break;
+        if (char !== "\\") {
+          narration += char;
+          continue;
+        }
+        i += 1;
+        if (i >= text.length) break;
+        if (text[i] === "u") {
+          const hex = text.slice(i + 1, i + 5);
+          if (!/^[0-9a-f]{4}$/i.test(hex)) break;
+          narration += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        } else {
+          narration += escapes[text[i]] ?? text[i];
+        }
+      }
+      // Hold back half of a surrogate pair until its other half arrives.
+      return narration.replace(/[\uD800-\uDBFF]$/, "");
+    }
+
+    let streamingNarrationFrame = 0;
+
+    function scheduleStreamingNarrationRender() {
+      if (streamingNarrationFrame) return;
+      streamingNarrationFrame = requestAnimationFrame(() => {
+        streamingNarrationFrame = 0;
+        if (!transientUi.generatingTurn || !transientUi.streamingNarration) return;
+        const article = $("storyArea")?.querySelector(".loading-card article.narration");
+        if (article) article.innerHTML = renderMarkdown(transientUi.streamingNarration);
+      });
+    }
+
+    // A held stream collects text without showing it. Speculative drafts use this so
+    // the player never sees a scene that a trigger check then discards.
+    function createNarrationStream({ held = false } = {}) {
+      let latest = "";
+      let visible = !held;
+      const publish = () => {
+        if (!visible || !latest || !transientUi.generatingTurn) return;
+        transientUi.streamingNarration = latest;
+        scheduleStreamingNarrationRender();
+      };
+      return {
+        update(jsonText) {
+          const narration = extractPartialNarration(jsonText);
+          if (!narration) return;
+          latest = narration;
+          publish();
+        },
+        release() {
+          visible = true;
+          publish();
+        }
+      };
     }
 
     function openImagePromptDialog(turn = state.turns[state.viewIndex]) {
@@ -11157,6 +11227,96 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       return { messages: proportional.messages, modelRequest };
     }
 
+    // Reads an OpenRouter SSE stream and returns the same shape as a non-streaming reply.
+    async function readOpenRouterStream(res, onText) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      const data = { choices: [{ message: { content: "" }, finish_reason: "" }] };
+      const choice = data.choices[0];
+      let buffer = "";
+      const handleLine = line => {
+        // Other lines are SSE comments such as ": OPENROUTER PROCESSING" keep-alives.
+        if (!line.startsWith("data:")) return;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        let chunk;
+        try { chunk = JSON.parse(payload); } catch (_) { return; }
+        if (chunk.error) {
+          data.error = chunk.error;
+          return;
+        }
+        if (chunk.model) data.model = chunk.model;
+        if (chunk.usage) data.usage = chunk.usage;
+        const part = chunk.choices?.[0];
+        if (!part) return;
+        if (part.finish_reason) choice.finish_reason = part.finish_reason;
+        if (part.native_finish_reason) choice.native_finish_reason = part.native_finish_reason;
+        const text = normalizeContent(part.delta?.content);
+        if (!text) return;
+        choice.message.content += text;
+        try { onText(choice.message.content); } catch (err) { console.warn("Could not display streamed text.", err); }
+      };
+      while (!data.error) {
+        const { done, value } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = done ? "" : lines.pop();
+        lines.forEach(handleLine);
+        if (done) return data;
+      }
+      reader.cancel().catch(() => {});
+      return data;
+    }
+
+    // OpenRouter's Response Healing does not run on streamed replies, so fix the common
+    // slips locally: code fences, raw line breaks in strings, trailing commas and missing
+    // closing brackets. Returns null unless the result is a complete story response.
+    function healStreamedStoryJson(text) {
+      const source = normalizeContent(text);
+      const start = source.indexOf("{");
+      if (start < 0) return null;
+      const closers = [];
+      let out = "";
+      let inString = false;
+      for (let i = start; i < source.length; i += 1) {
+        const char = source[i];
+        if (inString) {
+          if (char === "\\") {
+            out += char + (source[i + 1] ?? "");
+            i += 1;
+          } else if (char < " ") {
+            out += JSON.stringify(char).slice(1, -1);
+          } else {
+            out += char;
+            if (char === '"') inString = false;
+          }
+          continue;
+        }
+        if (char === "`") break;
+        if (char === "}" || char === "]") {
+          out = out.replace(/,\s*$/, "");
+          while (closers.length && closers[closers.length - 1] !== char) out += closers.pop();
+          if (!closers.length) return null;
+          closers.pop();
+          out += char;
+          if (!closers.length) break;
+          continue;
+        }
+        if (char === '"') inString = true;
+        else if (char === "{") closers.push("}");
+        else if (char === "[") closers.push("]");
+        out += char;
+      }
+      if (inString) return null;
+      out = out.replace(/,\s*$/, "") + closers.reverse().join("");
+      try {
+        const parsed = JSON.parse(out);
+        return isCompleteStoryJsonResponse(parsed) ? parsed : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
     async function fetchOpenRouterJsonOnce(label, messages, options = {}) {
       const key = String(options.api_key ?? state.settings.apiKey ?? "").trim();
       if (!key) throw new Error("Enter your OpenRouter API key first.");
@@ -11198,6 +11358,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       } else if (!disableJsonResponseFormat && options.disable_json_response_format !== true) {
         payload.response_format = { type: "json_object" };
       }
+      const narrationStream = options.narration_stream || null;
+      if (narrationStream) payload.stream = true;
       addCommunityPlayerToOpenRouterPayload(payload, key);
       const fetchOptions = {
         method: "POST",
@@ -11210,20 +11372,26 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         body: JSON.stringify(payload)
       };
       if (options.signal) fetchOptions.signal = options.signal;
-      const res = await withLlmResponseWait(() => fetch("https://openrouter.ai/api/v1/chat/completions", fetchOptions));
-      if (!res.ok) {
-        const errText = await res.text();
-        const requestError = new Error(`OpenRouter ${label} request failed (${res.status}): ${errText.slice(0, 900)}`);
-        requestError.status = res.status;
+      const sendRequest = () => fetch("https://openrouter.ai/api/v1/chat/completions", fetchOptions);
+      const res = await (options.background ? sendRequest() : withLlmResponseWait(sendRequest));
+      const throwRequestError = (status, errText) => {
+        const requestError = new Error(`OpenRouter ${label} request failed (${status}): ${errText.slice(0, 900)}`);
+        requestError.status = status;
         requestError.openRouterErrorText = errText;
-        if (isCommunityApiKey(key) && isOpenRouterDailyUsageLimitResponse(res.status, errText)) {
+        if (isCommunityApiKey(key) && isOpenRouterDailyUsageLimitResponse(status, errText)) {
           requestError.isCommunityDailyLimitError = true;
           requestError.userFacingMessage = communityDailyLimitPopupMessage();
           showCommunityDailyLimitPopup();
         }
         throw requestError;
-      }
-      const data = await res.json();
+      };
+      if (!res.ok) throwRequestError(res.status, await res.text());
+      const streamed = !!narrationStream && !!res.body && /text\/event-stream/i.test(res.headers.get("content-type") || "");
+      const data = streamed
+        ? await readOpenRouterStream(res, text => narrationStream.update(text))
+        : await res.json();
+      // Once a stream has started, failures arrive as events instead of an HTTP status.
+      if (streamed && data.error) throwRequestError(Number(data.error.code) || 502, JSON.stringify({ error: data.error }));
       const choice = data?.choices?.[0] || null;
       const content = choice?.message?.content;
       const finishReason = String(choice?.finish_reason || choice?.native_finish_reason || "").trim().toLowerCase();
@@ -11251,7 +11419,15 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         throw noContentError;
       }
       try {
-        const parsed = extractJson(content);
+        let parsed;
+        try {
+          parsed = extractJson(content);
+        } catch (parseErr) {
+          // No finish reason means the connection dropped, so the text is not complete.
+          parsed = streamed && finishReason && finishReason !== "length" ? healStreamedStoryJson(content) : null;
+          if (!parsed) throw parseErr;
+          console.warn(`[Infinite Quest] ${label} returned slightly malformed JSON; repaired it locally.`);
+        }
         // A story response that actually ended because of the token limit is never
         // safe to commit, even if provider-side response healing made the partial
         // JSON syntactically valid. Force it through the length-recovery path.
@@ -12336,21 +12512,26 @@ Memory rules:
 - Be concise enough to remain useful as prompt context, but do not drop plot-relevant characters, setting facts, choices, or consequences.`;
     }
 
-    function buildFullHistoryUpdatePrompt() {
+    function buildFullHistoryUpdatePrompt(throughTurn) {
       const hasExisting = fullHistoryHasContent();
-      const turnCountToMerge = hasExisting ? MEMORY_SUBSEQUENT_COMPRESS_INTERVAL : MEMORY_FIRST_COMPRESS_TURN_COUNT;
+      const uncompressed = throughTurn - Number(state.fullHistoryCompressedThroughTurn || 0);
+      const turnCountToMerge = Math.min(
+        MEMORY_MAX_UNCOMPRESSED_TURNS_IN_PROMPT,
+        Math.max(hasExisting ? MEMORY_SUBSEQUENT_COMPRESS_INTERVAL : MEMORY_FIRST_COMPRESS_TURN_COUNT, uncompressed)
+      );
+      const lastTurn = state.turns[throughTurn - 1];
       return JSON.stringify({
         task: hasExisting
           ? `Update the existing full history with the important information from the last ${turnCountToMerge} turns.`
           : `Create the first compressed full history summary from the first ${turnCountToMerge} turns.`,
         world: compactWorldForPrompt(),
         existing_full_history: hasExisting ? compactFullHistoryForPrompt() : null,
-        turns_to_merge: state.turns.slice(-turnCountToMerge).map(t => compactTurnForPrompt(t, PROMPT_LIMITS.currentNarration)),
+        turns_to_merge: state.turns.slice(Math.max(0, throughTurn - turnCountToMerge), throughTurn).map(t => compactTurnForPrompt(t, PROMPT_LIMITS.currentNarration)),
         turns_to_merge_count: turnCountToMerge,
         compressed_through_turn_before_update: Number(state.fullHistoryCompressedThroughTurn || 0),
-        compressed_through_turn_after_update: state.turns.length,
-        current_scratchpad: promptText(state.scratchpad || "", PROMPT_LIMITS.scratchpad),
-        current_trackers: state.trackers.map(compactTrackerForPrompt),
+        compressed_through_turn_after_update: throughTurn,
+        current_scratchpad: promptText(getTurnScratchpad(lastTurn) || "", PROMPT_LIMITS.scratchpad),
+        current_trackers: getTurnTrackers(lastTurn).map(compactTrackerForPrompt),
         ...(String(state.world?.memoryInstructions || "").trim()
           ? { imported_memory_guidance: promptText(state.world.memoryInstructions, 4200) }
           : {}),
@@ -12358,14 +12539,16 @@ Memory rules:
       }, null, 2);
     }
 
-    function shouldUpdateFullHistoryBeforeNextTurn() {
-      if (isTurnSaverMode()) return false;
-      if (!state.settings.betterMemoryManagement) return false;
-      if (state.turns.length < MEMORY_FIRST_COMPRESS_TURN_COUNT) return false;
-      const alreadyCompressedThrough = Number(state.fullHistoryCompressedThroughTurn || 0);
-      if (alreadyCompressedThrough >= state.turns.length) return false;
-      if (!fullHistoryHasContent()) return true;
-      return state.turns.length - alreadyCompressedThrough >= MEMORY_SUBSEQUENT_COMPRESS_INTERVAL;
+    // Returns the turn number to compress through, or 0 when no update is due. The newest
+    // turn is left out so retrying or undoing it cannot leave its events in memory.
+    function fullHistoryUpdateTargetTurn() {
+      if (isTurnSaverMode() || !state.settings.betterMemoryManagement) return 0;
+      const throughTurn = state.turns.length - 1;
+      if (throughTurn < MEMORY_FIRST_COMPRESS_TURN_COUNT) return 0;
+      const uncompressed = throughTurn - Number(state.fullHistoryCompressedThroughTurn || 0);
+      if (uncompressed <= 0) return 0;
+      if (fullHistoryHasContent() && uncompressed < MEMORY_SUBSEQUENT_COMPRESS_INTERVAL) return 0;
+      return throughTurn;
     }
 
     function playerEventTriggerCheckSystemPrompt() {
@@ -12609,9 +12792,13 @@ ${beforeOnlyRule}
     function startSpeculativeStoryGeneration(action, rollResult = null, eventTriggerResults = [], options = {}) {
       const controller = typeof AbortController === "function" ? new AbortController() : null;
       let settled = false;
-      const speculativeOptions = controller
-        ? { signal: controller.signal, skipNameCorrection: true, forceStorytellerMode: !!options.forceStorytellerMode }
-        : { skipNameCorrection: true, forceStorytellerMode: !!options.forceStorytellerMode };
+      const narrationStream = createNarrationStream({ held: true });
+      const speculativeOptions = {
+        skipNameCorrection: true,
+        forceStorytellerMode: !!options.forceStorytellerMode,
+        narration_stream: narrationStream
+      };
+      if (controller) speculativeOptions.signal = controller.signal;
       const promise = callOpenRouterChat(action, rollResult, eventTriggerResults, speculativeOptions)
         .then(raw => {
           settled = true;
@@ -12626,6 +12813,7 @@ ${beforeOnlyRule}
           if (!settled && controller) controller.abort();
         },
         async unwrap() {
+          narrationStream.release();
           const result = await promise;
           if (!result.ok) throw result.error;
           return applyNameCorrectionToValue(result.raw, { context: "the accepted speculative story response", maxTokens: 4400 });
@@ -12694,17 +12882,40 @@ ${addition}`.trim();
       markUnsavedForFullExport();
     }
 
-    async function updateFullHistoryFromRecentTurns() {
-      const raw = await callOpenRouterJson("full history memory compression", buildOpenRouterInstructionMessages(
-        memorySummarySystemPrompt(),
-        () => buildFullHistoryUpdatePrompt()
-      ), { nemotron_long_response: "full_history", temperature: 0.2, max_tokens: 2600, json_retries: 2, no_content_retries: 2 });
-      const normalized = normalizeFullHistory(raw);
-      if (!normalized) throw new Error("The model did not return a usable full-history memory summary.");
-      state.fullHistory = normalized;
-      setFullHistoryCompressedThroughCurrentTurn();
-      markUnsavedForFullExport();
-      return normalized;
+    let fullHistoryUpdateRunning = false;
+
+    async function updateFullHistoryInBackground() {
+      const throughTurn = fullHistoryUpdateTargetTurn();
+      if (!throughTurn || fullHistoryUpdateRunning) return;
+      fullHistoryUpdateRunning = true;
+      // Identifies the story branch and memory this update is based on.
+      const basis = () => JSON.stringify([
+        state.turns[throughTurn - 1]?.id || "",
+        Number(state.fullHistoryCompressedThroughTurn || 0),
+        normalizeFullHistory(state.fullHistory)
+      ]);
+      const startingBasis = basis();
+      try {
+        const raw = await callOpenRouterJson("full history memory compression", buildOpenRouterInstructionMessages(
+          memorySummarySystemPrompt(),
+          () => buildFullHistoryUpdatePrompt(throughTurn)
+        ), { nemotron_long_response: "full_history", temperature: 0.2, max_tokens: 2600, json_retries: 2, no_content_retries: 2, background: true });
+        const normalized = normalizeFullHistory(raw);
+        if (!normalized) throw new Error("The model did not return a usable full-history memory summary.");
+        if (basis() !== startingBasis) {
+          console.debug("[Infinite Quest] Discarded a memory update because the story changed while it was running.");
+          return;
+        }
+        state.fullHistory = normalized;
+        state.fullHistoryCompressedThroughTurn = throughTurn;
+        markUnsavedForFullExport();
+        saveState();
+      } catch (err) {
+        // Nothing is lost: uncompressed turns stay in the prompt and the next turn tries again.
+        console.warn("[Infinite Quest] Background memory compression failed; it will be retried after the next turn.", err);
+      } finally {
+        fullHistoryUpdateRunning = false;
+      }
     }
 
     function buildUserPrompt(action, rollResult = null, eventTriggerResults = []) {
@@ -14170,11 +14381,6 @@ SVG requirements:
         branchResult.pendingAiHordeCancellationTurns.forEach(discardVideoSessionDataForTurn);
         void deleteIndexedDbMediaForTurns(branchResult.pendingAiHordeCancellationTurns);
         if (waitingForManualRpgSelection) showLlmWaitIndicator();
-        if (shouldUpdateFullHistoryBeforeNextTurn()) {
-          setBusy(true, "Compressing memories");
-          await updateFullHistoryFromRecentTurns();
-          saveState();
-        }
         const triggersSuppressed = areEventTriggersSuppressed();
         const pendingFromPreviousAfterChecks = triggersSuppressed
           ? []
@@ -14197,14 +14403,14 @@ SVG requirements:
             speculativeStory.abort();
             activatedForMainStory.push(...beforeTriggerResults);
             setBusy(true, "Rewriting scene with triggers");
-            raw = await callOpenRouterChat(action, roll, activatedForMainStory, { forceStorytellerMode: storytellerRequest });
+            raw = await callOpenRouterChat(action, roll, activatedForMainStory, { forceStorytellerMode: storytellerRequest, narration_stream: createNarrationStream() });
           } else {
             setBusy(true, "Finishing scene");
             raw = await speculativeStory.unwrap();
           }
         } else {
           setBusy(true, "Writing scene");
-          raw = await callOpenRouterChat(action, roll, activatedForMainStory, { forceStorytellerMode: storytellerRequest });
+          raw = await callOpenRouterChat(action, roll, activatedForMainStory, { forceStorytellerMode: storytellerRequest, narration_stream: createNarrationStream() });
         }
         applyTurnState(raw);
         const turn = normalizeTurnResult(raw, action, roll, { storytellerRequest });
@@ -14256,6 +14462,8 @@ SVG requirements:
         if (shouldAutoGenerateTurnImages() && turn.imagePrompt) {
           generateImageForTurnInBackground(turn, turn.imagePrompt);
         }
+
+        void updateFullHistoryInBackground();
 
         const reachedTurn55WithCommunityKey = isCommunityApiKey(state.settings.apiKey) && Number(turn.turnNumber) === 55;
         if (reachedTurn55WithCommunityKey) {
