@@ -715,7 +715,8 @@
       display: inline-flex;
       align-items: center;
       gap: 10px;
-      max-width: min(360px, calc(100vw - 36px));
+      width: max-content;
+      max-width: calc(100vw - 36px);
       padding: 12px 14px;
       background: rgba(7, 13, 24, .94);
       border: 1px solid rgba(255,255,255,.17);
@@ -4165,6 +4166,7 @@ const PawYAML = (() => {
       pendingAction: "",
       streamingNarration: "",
       pendingRoll: null,
+      writtenTurn: null,
       nanoGptLoad: { loading: false, error: "" },
       editingImageTurnId: null,
       editingResponseTurnId: null,
@@ -10173,7 +10175,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
         const pending = transientUi.pendingAction || (isStorytellerMode() ? "Directing the next turn..." : "Resolving your action...");
         const pendingInputLabel = isStorytellerMode() ? "Storyteller instructions" : "Player action";
         const priorTurn = state.turns[state.turns.length - 1] || null;
-        const displayAsset = (isPollinationsImageMode() || isManualCopyPasteImageModel() || isAiHordeImageMode() || isAiHordeSvgImageMode()) ? imageAssetToDisplay(priorTurn) : null;
+        const displayAsset = (transientUi.writtenTurn || isPollinationsImageMode() || isManualCopyPasteImageModel() || isAiHordeImageMode() || isAiHordeSvgImageMode()) ? imageAssetToDisplay(priorTurn) : null;
         const imageWrapClass = isPollinationsImageMode() ? "image-wrap pollinations-square" : "image-wrap aspect-ratio-locked";
         const imageWrapStyle = imageAssetAspectStyle(displayAsset, displayAsset?.turn || priorTurn);
         const imageHtml = displayAsset?.url
@@ -10431,6 +10433,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       transientUi.pendingAction = String(action || "").trim();
       transientUi.streamingNarration = "";
       transientUi.pendingRoll = null;
+      transientUi.writtenTurn = null;
       scrollViewportToTop();
       renderStory();
       renderChoices();
@@ -10441,6 +10444,7 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       transientUi.pendingAction = "";
       transientUi.streamingNarration = "";
       transientUi.pendingRoll = null;
+      transientUi.writtenTurn = null;
     }
 
     // Reads the "narration" string out of story JSON that may still be arriving.
@@ -11199,6 +11203,8 @@ Infinite Quest is not affiliated with OpenRouter, and its creator does not make 
       normalizeEventTriggerState(state);
       return state.eventTriggers.filter(trigger => {
         if (trigger.timing !== phase) return false;
+        // One-time triggers that already fired cannot fire again, so the model need not check them.
+        if (Number(trigger.triggeredCount) > 0 && /\bonly when triggered_count is 0\b/i.test(trigger.condition || "")) return false;
         return eventTriggerEvaluationMode(trigger) === "llm";
       });
     }
@@ -14807,9 +14813,29 @@ SVG requirements:
         state.turns.push(turn);
         state.viewIndex = state.turns.length - 1;
 
+        if (shouldAutoGenerateTurnImages() && turn.imagePrompt) {
+          const requestedDimensions = configuredImageDimensions();
+          turn.imageAspectRatio = state.settings.imageAspectRatio || "3:2";
+          turn.imageWidth = requestedDimensions.width;
+          turn.imageHeight = requestedDimensions.height;
+        }
+        let imageStarted = false;
+        const startTurnImage = () => {
+          if (imageStarted || !shouldAutoGenerateTurnImages() || !turn.imagePrompt) return;
+          imageStarted = true;
+          void generateImageForTurnInBackground(turn, turn.imagePrompt);
+        };
+
         const deterministicAfterCheck = runDeterministicEventTriggerChecks(action, turn.turnNumber, "after");
         let afterTriggerResults = [...deterministicAfterCheck.activated];
-        if (eventTriggersForPhase("after").length) {
+        const checkAfterTriggers = eventTriggersForPhase("after").length > 0;
+        if (checkAfterTriggers || (!isTurnSaverMode() && afterTriggerResults.some(item => item.addTextAfter))) {
+          // The scene is written, so the image does not have to wait for the trigger requests.
+          transientUi.writtenTurn = turn;
+          transientUi.streamingNarration ||= turn.narration;
+          startTurnImage();
+        }
+        if (checkAfterTriggers) {
           setBusy(true, "Checking after-response triggers");
           const llmAfterTriggerResults = await runCombinedEventTriggerChecks("after", action, { currentTurn: turn.turnNumber, generatedTurn: turn });
           if (llmAfterTriggerResults.length) afterTriggerResults.push(...llmAfterTriggerResults);
@@ -14830,13 +14856,7 @@ SVG requirements:
         markUnsavedForFullExport();
         clearGenerationTransition();
 
-        if (shouldAutoGenerateTurnImages() && turn.imagePrompt) {
-          const requestedDimensions = configuredImageDimensions();
-          turn.imageAspectRatio = state.settings.imageAspectRatio || "3:2";
-          turn.imageWidth = requestedDimensions.width;
-          turn.imageHeight = requestedDimensions.height;
-          turn.imageGenerating = true;
-        }
+        if (!imageStarted && shouldAutoGenerateTurnImages() && turn.imagePrompt) turn.imageGenerating = true;
 
         renderAll();
         saveState();
@@ -14847,9 +14867,7 @@ SVG requirements:
         renderAll();
         await waitForTurnNarrationDisplayed(turn);
 
-        if (shouldAutoGenerateTurnImages() && turn.imagePrompt) {
-          generateImageForTurnInBackground(turn, turn.imagePrompt);
-        }
+        startTurnImage();
 
         void updateFullHistoryInBackground();
 
